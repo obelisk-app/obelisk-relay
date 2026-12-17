@@ -216,6 +216,7 @@ struct InviteState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RedeemError {
+    SelfInvite,
     Unknown,
     Revoked,
     Expired,
@@ -228,6 +229,7 @@ impl RedeemError {
     pub fn as_str(self) -> &'static str {
         match self {
             RedeemError::Unknown => "unknown",
+            RedeemError::SelfInvite => "self_invite",
             RedeemError::Revoked => "revoked",
             RedeemError::Expired => "expired",
             RedeemError::Exhausted => "exhausted",
@@ -241,6 +243,7 @@ impl RedeemError {
     pub fn message(self) -> String {
         let detail = match self {
             RedeemError::Unknown => "this code does not exist on this relay",
+            RedeemError::SelfInvite => "you cannot redeem your own invite",
             RedeemError::Revoked => "this code was revoked",
             RedeemError::Expired => "this code has expired",
             RedeemError::Exhausted => "this code has no uses left",
@@ -500,6 +503,10 @@ impl RelayInviteStore {
             }
             (invite.created_by, invite.created_by_admin)
         };
+
+        if created_by == pk {
+            return Err(RedeemError::SelfInvite);
+        }
 
         if !created_by_admin {
             match self.effective_grant(&state, &created_by) {
@@ -782,6 +789,16 @@ mod tests {
         let code = generate_code();
         assert_eq!(code.len(), RELAY_INVITE_CODE_LEN);
         assert!(code.bytes().all(|b| CODE_ALPHABET.contains(&b)));
+    }
+
+    #[test]
+    fn self_claim_does_not_consume_the_last_slot() {
+        let store = RelayInviteStore::default();
+        let code = admin_code(&store, 1);
+        let owner = store.get(&code).unwrap().created_by;
+        assert_eq!(store.redeem(&code, owner, NOW), Err(RedeemError::SelfInvite));
+        assert_eq!(store.get(&code).unwrap().uses(), 0);
+        store.redeem(&code, pk(), NOW).unwrap();
     }
 
     #[test]

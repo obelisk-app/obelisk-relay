@@ -22,6 +22,7 @@ pub mod obelisk_index;
 pub mod pruner;
 pub mod reference_accounts;
 pub mod relay_invites;
+mod connection_budget;
 #[cfg(test)]
 pub mod relay_middleware_integration_tests;
 #[cfg(test)]

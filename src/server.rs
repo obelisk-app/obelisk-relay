@@ -35,7 +35,7 @@ use governor::Quota;
 use nostr_sdk::prelude::PublicKey;
 use relay_builder::handle_upgrade_with_config;
 use relay_builder::{
-    middlewares::RateLimitMiddleware, CryptoHelper, Nip40ExpirationMiddleware, Nip70Middleware,
+    CryptoHelper, Nip40ExpirationMiddleware, Nip70Middleware,
     RelayBuilder, RelayConfig, RelayInfo, WebSocketConfig,
 };
 use relay_builder::{websocket::ConnectionConfig, HandlerFactory, WebSocketUpgrade};
@@ -631,7 +631,7 @@ pub async fn run_server(
     if let Some(n) = settings.global_rate_limit_per_minute {
         info!("Global rate limit: {} events/minute", n);
     }
-    let rate_limiter = RateLimitMiddleware::<()>::with_global_limit(per_conn_quota, global_quota);
+    let rate_limiter = crate::connection_budget::ConnectionBudget::new(per_conn_quota, global_quota);
     let search_capability = SearchCapabilityMiddleware::new(settings.enable_indexed_search);
 
     // Group discovery arrives as `{"kinds":[39000]}`, which matches no index in
@@ -709,13 +709,15 @@ pub async fn run_server(
     // for every pubkey it has ever checked until `retain_recent` drops the ones
     // whose budget has fully refilled.
     let rate_limiters = groups_processor.rate_limiters();
-    if !rate_limiters.is_empty() {
+    {
+        let socket_budgets = rate_limiter.clone();
         let token = cancellation_token.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(600));
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
+                        socket_budgets.prune();
                         for limiter in &rate_limiters {
                             limiter.retain_recent();
                             limiter.shrink_to_fit();

@@ -1117,11 +1117,14 @@ impl Group {
 
         let roles_event = self.generate_roles_event(relay_pubkey);
         let members_event = self.generate_members_event(relay_pubkey);
+        // Clients and startup recovery use 39001, not just the member list.
+        let admins_event = self.generate_admins_event(relay_pubkey)?;
 
         Ok(vec![
             StoreCommand::SaveSignedEvent(event, self.scope.clone(), None),
             StoreCommand::SaveUnsignedEvent(roles_event, self.scope.clone(), None),
             StoreCommand::SaveUnsignedEvent(members_event, self.scope.clone(), None),
+            StoreCommand::SaveUnsignedEvent(admins_event, self.scope.clone(), None),
         ])
     }
 
@@ -3291,10 +3294,32 @@ mod tests {
         // Then make them an admin
         let add_admin_event =
             create_test_role_event(&admin_keys, &group_id, member_keys.public_key(), "admin").await;
-        group
+        let promotion = group
             .set_roles(Box::new(add_admin_event), &admin_keys.public_key())
             .unwrap();
         assert!(group.is_admin(&member_keys.public_key()));
+        let published_admins = |commands: &[StoreCommand]| {
+            commands
+                .iter()
+                .find_map(|cmd| match cmd {
+                    StoreCommand::SaveUnsignedEvent(event, _, _)
+                        if event.kind == KIND_GROUP_ADMINS_39001 =>
+                    {
+                        let admins = event
+                            .tags
+                            .filter(TagKind::p())
+                            .map(|tag| PublicKey::from_hex(tag.content().unwrap()).unwrap())
+                            .collect::<HashSet<_>>();
+                        Some(admins)
+                    }
+                    _ => None,
+                })
+                .expect("role changes must publish the current admin roster")
+        };
+        assert_eq!(
+            published_admins(&promotion),
+            HashSet::from([admin_keys.public_key(), member_keys.public_key()])
+        );
 
         // Now we can change the original admin to a member since there's another admin
         let event =
@@ -3305,6 +3330,10 @@ mod tests {
         assert!(result.is_ok());
         assert!(!group.is_admin(&admin_keys.public_key()));
         assert!(group.is_admin(&member_keys.public_key()));
+        assert_eq!(
+            published_admins(&result.unwrap()),
+            HashSet::from([member_keys.public_key()])
+        );
     }
 
     #[tokio::test]

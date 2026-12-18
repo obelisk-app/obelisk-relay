@@ -69,6 +69,9 @@ pub struct RelaySettings {
     pub whitelisted_pubkeys: Vec<String>,
     #[serde(default)]
     pub admin_pubkeys: Vec<String>,
+    /// Can edit public channel presentation, without console access.
+    #[serde(default)]
+    pub moderator_pubkeys: Vec<String>,
     /// Optional advertised relay name (NIP-11 / admin info). Defaults baked in if None.
     #[serde(default)]
     pub relay_name: Option<String>,
@@ -558,6 +561,7 @@ pub struct Settings {
     pub relay_url: String,
     pub local_addr: String,
     pub admin_keys: Vec<String>,
+    pub moderator_keys: Vec<String>,
     pub whitelisted_pubkeys: Vec<String>,
     pub websocket: WebSocketSettings,
     pub db_path: String,

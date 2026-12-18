@@ -709,11 +709,10 @@ fn validate_session(admin_state: &AdminState, headers: &HeaderMap) -> Option<Pub
     let token = extract_bearer_token(headers)?;
     let sessions = admin_state.sessions.read();
     let session = sessions.get(&token)?;
-    if session.expires_at > std::time::Instant::now() {
-        Some(session._pubkey)
-    } else {
-        None
-    }
+    let pubkey = session._pubkey;
+    let valid = session.expires_at > std::time::Instant::now();
+    drop(sessions);
+    (valid && is_admin(admin_state, &pubkey)).then_some(pubkey)
 }
 
 fn unauthorized() -> (StatusCode, Json<ErrorResponse>) {
@@ -788,33 +787,26 @@ pub(crate) fn admin_session_pubkey(state: &ServerState, headers: &HeaderMap) -> 
 /// runtime from the console (which `ServerState::admin_pubkeys` does not see
 /// until a restart).
 pub(crate) fn is_relay_admin(state: &ServerState, pubkey: &PublicKey) -> bool {
-    *pubkey == state.relay_public_key
-        || state.admin_pubkeys.contains(pubkey)
-        || ADMIN_SHARED
-            .get()
-            .is_some_and(|admin_state| is_admin(admin_state, pubkey))
+    *pubkey == state.relay_public_key || is_admin_pubkey(&state.admin_pubkeys, pubkey)
 }
 
 /// Every admin right now: the configured ones plus any added at runtime.
 pub(crate) fn current_admin_pubkeys(state: &ServerState) -> Vec<PublicKey> {
-    let mut out = state.admin_pubkeys.clone();
-    if let Some(admin_state) = ADMIN_SHARED.get() {
-        for pk in admin_state.admin_pubkeys.read().iter() {
-            if !out.contains(pk) {
-                out.push(*pk);
-            }
-        }
-    }
-    out
+    // init_admin_state seeds the live list with both configured and runtime
+    // admins. Unioning in the startup snapshot resurrects revoked grants.
+    ADMIN_SHARED.get().map_or_else(
+        || state.admin_pubkeys.clone(),
+        |live| live.admin_pubkeys.read().clone(),
+    )
 }
 
 /// Whether `pubkey` is a runtime or configured admin, without a `ServerState`:
 /// for the invite allowance check, which lives in the invite store.
 pub(crate) fn is_admin_pubkey(configured: &[PublicKey], pubkey: &PublicKey) -> bool {
-    configured.contains(pubkey)
-        || ADMIN_SHARED
-            .get()
-            .is_some_and(|admin_state| is_admin(admin_state, pubkey))
+    ADMIN_SHARED.get().map_or_else(
+        || configured.contains(pubkey),
+        |live| is_admin(live, pubkey),
+    )
 }
 
 fn consume_challenge(
@@ -6051,6 +6043,24 @@ pub fn init_admin_state(admin_pubkeys: Vec<PublicKey>, relay_url: String, config
         relay_url,
         config_dir,
     });
+}
+
+#[test]
+fn removing_admin_invalidates_an_existing_console_session() {
+    let pk = nostr_sdk::Keys::generate().public_key();
+    let state = AdminState {
+        admin_pubkeys: Arc::new(RwLock::new(vec![pk])),
+        sessions: Default::default(),
+        challenges: Default::default(),
+        relay_url: String::new(),
+        config_dir: String::new(),
+    };
+    let token = create_session(&state, pk);
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+    assert_eq!(validate_session(&state, &headers), Some(pk));
+    state.admin_pubkeys.write().clear();
+    assert_eq!(validate_session(&state, &headers), None);
 }
 
 #[cfg(test)]

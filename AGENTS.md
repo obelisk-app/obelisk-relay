@@ -119,10 +119,10 @@ Called when a client sends an EVENT.
 | Kind | Handler | What Happens |
 |------|---------|-------------|
 | 9007 | `handle_group_create` | Creates group, sets creator as admin |
-| 9002 | `handle_edit_metadata` | Updates group name/description/settings |
-| 9021 | `handle_join_request` | Auto-accepts (open) or queues (closed) |
+| 9002 | `edit_metadata_as` | Channel admin settings or strictly validated name/about/picture patch |
+| 9021 | `handle_join_request` | Accepts a valid invite or open join, queues a code-free closed request, rejects invalid codes and bans |
 | 9022 | `handle_leave_request` | Removes member from group |
-| 9006 | `handle_set_roles` | Assigns roles to members |
+| 9006 | `handle_set_roles` | Assigns roles, or handles an authenticated relay-bound editor/ban action |
 | 9000 | `handle_put_user` | Admin adds user to group |
 | 9001 | `handle_remove_user` | Admin removes user from group |
 | 9008 | `handle_delete_group` | Deletes group and all its data |
@@ -176,7 +176,7 @@ groups.get(&(Scope::Default, "general".into()))
 | `get_group()` | Processor | Lookup group by scope + ID |
 | `find_group_from_event()` | Processor | Find group from event's h-tag |
 | `handle_group_create()` | Kind 9007 | Create new group |
-| `handle_edit_metadata()` | Kind 9002 | Update group settings |
+| `edit_metadata_as()` | Kind 9002 | Check actor and allowed fields under the group lock |
 | `handle_join_request()` | Kind 9021 | Process join request |
 | `handle_leave_request()` | Kind 9022 | Process leave |
 | `handle_put_user()` | Kind 9000 | Add member |
@@ -198,17 +198,20 @@ groups.get(&(Scope::Default, "general".into()))
 Each `Group` struct manages:
 - **Metadata** — name, description, picture, public/private, open/closed, broadcast
 - **Members** — pubkey → roles mapping
-- **Roles** — admin, moderator, member, custom roles with permissions
+- **Roles** — channel admins and members; editor grants and bans are stored separately from custom labels
 - **Invites** — code → invite details (expiration, max uses)
 - **Join requests** — pending requests for closed groups
 
 ### Permission Model
 ```
 Admin       → Full control (create/delete groups, manage members, set roles, moderate)
-Moderator   → Delete events, manage content
+Editor      → Name, description and picture; no delegation or access changes
 Member      → Post content, leave group
 Non-member  → Read public groups, submit join requests
+Banned      → No joins or posts; public reads stay public
 ```
+
+See [Channel moderation v1](docs/channel-moderation.md) for independent public and channel grants, credentials and restart behavior.
 
 ### Key Methods
 | Method | Purpose |
@@ -229,8 +232,8 @@ Non-member  → Read public groups, submit join requests
 - Stores Nostr events in LMDB (Lightning Memory-Mapped Database)
 - Supports scoped storage for multi-tenant subdomains
 - Handles `StoreCommand`s from the processor:
-  - `SaveSignedEvent` — store an event as-is
-  - `SaveUnsignedEvent` — relay signs and stores (for metadata events 39000-39003)
+  - `SaveSignedEvent` — stored as-is, including 39000-39003 signed by the processor to preserve separate `d` addresses
+  - `SaveUnsignedEvent` — internal generation before signing; other unsigned events may be batched upstream
   - `DeleteEvents` — remove events by filter
 
 ### Utilities

@@ -217,6 +217,7 @@ pub struct StorageStats {
 /// kinds an operator would actually act on.
 #[derive(Debug)]
 pub struct Groups {
+    pub(crate) state_signer: std::sync::OnceLock<Keys>,
     db: Arc<RelayDatabase>,
     groups: DashMap<ScopedGroupKey, Group>, // (scope, group_id) -> Group
     pub relay_pubkey: PublicKey,
@@ -289,6 +290,7 @@ impl Groups {
 
         Ok(Self {
             db: database,
+            state_signer: Default::default(),
             groups: all_groups,
             relay_pubkey,
             relay_url,
@@ -300,18 +302,16 @@ impl Groups {
     async fn load_groups_for_scope(
         database: Arc<RelayDatabase>,
         scope: &Scope,
-        _relay_pubkey: PublicKey,
+        relay_pubkey: PublicKey,
     ) -> Result<HashMap<String, Group>, Error> {
         info!("Loading groups from scope: {:?}", scope);
         let mut groups = HashMap::new();
 
-        // Step 1: Load current state from replaceable events
+        // Only this relay can assert a roster, including on an older database
+        // that still contains addressable events signed by clients.
         let metadata_filter = vec![Filter::new()
-            .kinds(vec![
-                KIND_GROUP_METADATA_39000, // 39000
-                KIND_GROUP_ADMINS_39001,   // 39001
-                KIND_GROUP_MEMBERS_39002,  // 39002
-            ])
+            .author(relay_pubkey)
+            .kinds(ADDRESSABLE_EVENT_KINDS)
             .since(Timestamp::from(0))];
 
         let metadata_events = match database.query(metadata_filter, scope).await {
@@ -330,8 +330,8 @@ impl Groups {
         );
 
         // Process events in order to build current state
-        for event in metadata_events.clone() {
-            let group_id = match Group::extract_group_id(&event) {
+        for event in metadata_events.iter() {
+            let group_id = match Group::extract_group_id(event) {
                 Some(id) => id,
                 None => {
                     warn!("Group ID not found in event: {:?}", event);
@@ -344,11 +344,11 @@ impl Groups {
                 groups
                     .entry(group_id.to_string())
                     .or_insert_with(|| {
-                        let mut g = Group::from(&event);
+                        let mut g = Group::from(event);
                         g.scope = scope.clone();
                         g
                     })
-                    .load_metadata_from_event(&event)?;
+                    .load_metadata_from_event(event)?;
             } else if event.kind == KIND_GROUP_ADMINS_39001
                 || event.kind == KIND_GROUP_MEMBERS_39002
             {
@@ -356,11 +356,17 @@ impl Groups {
                 groups
                     .entry(group_id.to_string())
                     .or_insert_with(|| {
-                        let mut g = Group::from(&event);
+                        let mut g = Group::from(event);
                         g.scope = scope.clone();
                         g
                     })
-                    .load_members_from_event(&event)?;
+                    .load_members_from_event(event)?;
+            }
+        }
+        // A roles snapshot may sort before the group's first roster.
+        for event in metadata_events.iter() {
+            if let Some(group) = Group::extract_group_id(event).and_then(|id| groups.get(id)) {
+                group.remember_state_time(event.kind, event.created_at);
             }
         }
 
@@ -560,7 +566,11 @@ impl Groups {
         let mut group_ref_opt = self.groups.get_mut(&key);
 
         if let Some(ref mut group_ref) = group_ref_opt {
-            if event.pubkey != self.relay_pubkey && event.kind != KIND_GROUP_USER_LEAVE_REQUEST_9022
+            // Metadata has its own authorization inside the group lock. A
+            // public read-only channel may be closed to automatic membership.
+            if event.pubkey != self.relay_pubkey
+                && event.kind != KIND_GROUP_USER_LEAVE_REQUEST_9022
+                && event.kind != KIND_GROUP_EDIT_METADATA_9002
             {
                 let verification_result = group_ref.verify_member_access(&event.pubkey, event.kind);
                 verification_result?
@@ -688,9 +698,6 @@ impl Groups {
             }
         }
 
-        // Now insert the new group with scope
-        self.groups.insert(key, group.clone());
-
         metrics::groups_created().increment(1);
 
         // Make sure we're using the correct scope for all StoreCommands
@@ -701,6 +708,7 @@ impl Groups {
                 .into_iter()
                 .map(|e| StoreCommand::SaveUnsignedEvent(e, scope.clone(), None)),
         );
+        self.groups.insert(key, group);
 
         Ok(commands)
     }
@@ -772,12 +780,21 @@ impl Groups {
         event: Box<Event>,
         scope: &Scope,
     ) -> Result<Vec<StoreCommand>, Error> {
+        self.edit_metadata_as(event, scope, false)
+    }
+
+    pub(crate) fn edit_metadata_as(
+        &self,
+        event: Box<Event>,
+        scope: &Scope,
+        public_editor: bool,
+    ) -> Result<Vec<StoreCommand>, Error> {
         let event_id = event.id;
         let mut group = self
             .find_group_from_event_mut(&event, scope)?
             .ok_or_else(|| Error::event_error("[EditMetadata] Group not found", event_id))?;
 
-        group.set_metadata(&event, &self.relay_pubkey)?;
+        group.edit_metadata(&event, &self.relay_pubkey, public_editor)?;
 
         // Force-public policy: re-apply after every edit so a 9002 carrying
         // ["private"] doesn't quietly flip a public-only relay's group back
@@ -1822,43 +1839,63 @@ impl Groups {
         let pubkey =
             PublicKey::from_hex(pubkey_hex).map_err(|_| Error::notice("Invalid pubkey"))?;
 
-        // Find key
-        let key = self
-            .groups
-            .iter()
-            .find(|e| e.key().1 == group_id)
-            .map(|e| e.key().clone())
-            .ok_or_else(|| Error::notice("Group not found"))?;
+        // The console supplies only an id. Refuse ambiguous names instead of
+        // removing someone from whichever scope the map happens to visit first.
+        let key = {
+            let mut matches = self.groups.iter().filter(|e| e.key().1 == group_id);
+            let key = matches
+                .next()
+                .map(|e| e.key().clone())
+                .ok_or_else(|| Error::notice("Group not found"))?;
+            if matches.next().is_some() {
+                return Err(Error::notice("Ambiguous group scope"));
+            }
+            key
+        };
 
-        {
+        let signer = self
+            .state_signer
+            .get()
+            .ok_or_else(|| Error::internal("Group state signer unavailable"))?;
+        let removal = UnsignedEvent::new(
+            self.relay_pubkey,
+            Timestamp::now(),
+            KIND_GROUP_REMOVE_USER_9001,
+            vec![
+                Tag::custom(TagKind::h(), [group_id]),
+                Tag::public_key(pubkey),
+            ],
+            "".to_string(),
+        )
+        .sign_with_keys(signer)
+        .map_err(|e| Error::internal(e.to_string()))?;
+        let commands = {
             let mut group = self
                 .groups
                 .get_mut(&key)
                 .ok_or_else(|| Error::notice("Group not found"))?;
-
-            if !group.members.contains_key(&pubkey) {
+            if !group.is_member(&pubkey) {
                 return Err(Error::notice("Member not found"));
             }
-            group.members.remove(&pubkey);
+            group.remove_members(Box::new(removal), &self.relay_pubkey)?
+        };
+        // Retain the signed moderation history. Deleting just a 9000 doesn't
+        // change either roster used by startup recovery.
+        for command in commands {
+            let event = match command {
+                StoreCommand::SaveSignedEvent(event, _, _) => *event,
+                StoreCommand::SaveUnsignedEvent(event, _, _) => event
+                    .sign_with_keys(signer)
+                    .map_err(|e| Error::internal(e.to_string()))?,
+                StoreCommand::DeleteEvents(..) => {
+                    return Err(Error::internal("Unexpected group removal command"))
+                }
+            };
+            self.db
+                .save_event(&event, &key.0)
+                .await
+                .map_err(|e| Error::internal(e.to_string()))?;
         }
-
-        let scope = &key.0;
-
-        // Remove add-user events for this member from DB
-        let filter = Filter::new()
-            .kind(KIND_GROUP_ADD_USER_9000)
-            .custom_tag(
-                SingleLetterTag::lowercase(Alphabet::H),
-                group_id.to_string(),
-            )
-            .custom_tag(
-                SingleLetterTag::lowercase(Alphabet::P),
-                pubkey_hex.to_string(),
-            );
-        self.db
-            .delete(filter, scope)
-            .await
-            .map_err(|e| Error::internal(e.to_string()))?;
 
         info!(
             "Admin removed member '{}' from group '{}'",
@@ -2014,6 +2051,7 @@ mod tests {
 
         Groups {
             db: Arc::new(db),
+            state_signer: Default::default(),
             groups: DashMap::new(),
             relay_pubkey: admin_keys.public_key(),
             relay_url: "wss://test.relay.url".to_string(),
@@ -2041,6 +2079,43 @@ mod tests {
             TEST_GROUP_ID.to_string(),
             scope,
         )
+    }
+
+    #[tokio::test]
+    async fn console_removal_survives_reload_and_preserves_last_admin() {
+        let (groups, admin, member, relay, id, scope) = setup_test_groups().await;
+        groups.state_signer.set(relay.clone()).unwrap();
+        let target = member.public_key();
+        {
+            let mut group = groups.get_group_mut(&scope, &id).unwrap();
+            group
+                .add_members(std::iter::once(GroupMember::new_admin(target)))
+                .unwrap();
+        }
+        groups
+            .admin_remove_group_member(&id, &target.to_hex())
+            .await
+            .unwrap();
+        assert!(groups
+            .admin_remove_group_member(&id, &admin.public_key().to_hex())
+            .await
+            .is_err());
+        // Even an old foreign-signed admin list in storage cannot restore a grant.
+        let foreign = create_test_event(
+            &member,
+            KIND_GROUP_ADMINS_39001,
+            vec![
+                Tag::identifier(id.clone()),
+                Tag::custom(TagKind::p(), [target.to_hex(), "admin".to_string()]),
+            ],
+        )
+        .await;
+        groups.db.save_event(&foreign, &scope).await.unwrap();
+        let reloaded = Groups::load_groups_for_scope(groups.db.clone(), &scope, relay.public_key())
+            .await
+            .unwrap();
+        assert!(reloaded[&id].is_admin(&admin.public_key()));
+        assert!(!reloaded[&id].is_member(&target));
     }
 
     #[tokio::test]
@@ -2716,18 +2791,12 @@ mod tests {
         let join_event =
             create_test_event(&member_keys, KIND_GROUP_USER_JOIN_REQUEST_9021, join_tags).await;
 
-        // According to NIP-29, the join request should be saved
-        let result = groups.handle_join_request(join_event, &scope).unwrap();
-        assert_eq!(result.len(), 1, "Join request should be saved");
-
-        match &result[0] {
-            StoreCommand::SaveSignedEvent(event, _, _) => {
-                assert_eq!(event.kind, KIND_GROUP_USER_JOIN_REQUEST_9021);
-            }
-            _ => panic!("Expected SaveSignedEvent command"),
-        }
-
+        assert!(groups.handle_join_request(join_event, &scope).is_err());
         let group = groups.get_group(&scope, &group_id).unwrap();
+        assert!(!group
+            .value()
+            .join_requests
+            .contains(&member_keys.public_key()));
         assert!(!group.value().is_member(&member_keys.public_key()));
     }
 
@@ -3196,12 +3265,11 @@ mod tests {
             join_tags2,
         )
         .await;
-        groups.handle_join_request(join_event2, &scope).unwrap();
+        assert!(groups.handle_join_request(join_event2, &scope).is_err());
 
-        // With single-use invites, second user should be added to join_requests instead of members
         let group = groups.get_group(&scope, &group_id).unwrap();
         assert!(!group.value().is_member(&non_member_keys.public_key()));
-        assert!(group
+        assert!(!group
             .value()
             .join_requests
             .contains(&non_member_keys.public_key()));

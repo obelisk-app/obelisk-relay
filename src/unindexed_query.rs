@@ -165,7 +165,7 @@ impl UnindexedQueryMiddleware {
 
     fn admits(&self, pubkey: Option<&PublicKey>) -> bool {
         self.whitelist.admits(pubkey, |pk| {
-            *pk == self.relay_pubkey || self.admin_pubkeys.contains(pk)
+            *pk == self.relay_pubkey || crate::admin::is_admin_pubkey(&self.admin_pubkeys, pk)
         })
     }
 

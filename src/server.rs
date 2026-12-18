@@ -34,11 +34,11 @@ use axum::{
 use governor::Quota;
 use nostr_sdk::prelude::PublicKey;
 use relay_builder::handle_upgrade_with_config;
-use relay_builder::{
-    CryptoHelper, Nip40ExpirationMiddleware, Nip70Middleware,
-    RelayBuilder, RelayConfig, RelayInfo, WebSocketConfig,
-};
 use relay_builder::{websocket::ConnectionConfig, HandlerFactory, WebSocketUpgrade};
+use relay_builder::{
+    CryptoHelper, Nip40ExpirationMiddleware, Nip70Middleware, RelayBuilder, RelayConfig, RelayInfo,
+    WebSocketConfig,
+};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -146,6 +146,7 @@ struct RetentionEntry {
 
 #[derive(Serialize)]
 struct RelayInfoWithObelisk<'a> {
+    channel_moderation: ChannelModeration,
     #[serde(flatten)]
     relay_info: &'a RelayInfo,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,6 +156,27 @@ struct RelayInfoWithObelisk<'a> {
     /// history is here" and "it is not".
     #[serde(skip_serializing_if = "Option::is_none")]
     retention: Option<Vec<RetentionEntry>>,
+}
+
+#[derive(Serialize)]
+struct ChannelModeration {
+    version: u8,
+    public_editors: Vec<String>,
+}
+
+impl ChannelModeration {
+    fn new(relay: &str, keys: &[PublicKey]) -> Self {
+        use sha2::{Digest, Sha256};
+        // Let a client check its own key without publishing a raw console roster.
+        let public_editors = keys
+            .iter()
+            .map(|key| format!("{:x}", Sha256::digest(format!("{relay}:{key}"))))
+            .collect();
+        Self {
+            version: 1,
+            public_editors,
+        }
+    }
 }
 
 /// Group the live policies by window so the advertisement matches the shape
@@ -227,8 +249,10 @@ fn relay_info_response(
     relay_info: &RelayInfo,
     obelisk: Option<&ObeliskNip11Capability>,
     retention: Option<Vec<RetentionEntry>>,
+    editors: &[PublicKey],
 ) -> Response {
     let body = RelayInfoWithObelisk {
+        channel_moderation: ChannelModeration::new(&relay_info.pubkey, editors),
         relay_info,
         obelisk,
         retention,
@@ -269,6 +293,10 @@ pub async fn run_server(
 ) -> Result<()> {
     // Setup metrics
     let metrics_handle = metrics::setup_metrics()?;
+    groups
+        .state_signer
+        .set(relay_keys.clone())
+        .map_err(|_| anyhow::anyhow!("group state signer already initialized"))?;
     let http_state = Arc::new(HttpServerState::new(groups.clone()));
 
     info!(
@@ -512,6 +540,12 @@ pub async fn run_server(
         admin_pubkeys.clone(),
         whitelist.clone(),
     );
+    let moderator_keys = settings
+        .moderator_keys
+        .iter()
+        .map(|key| PublicKey::from_hex(key))
+        .collect::<Result<Vec<_>, _>>()?;
+    groups_processor.moderator_pubkeys = moderator_keys.clone();
     groups_processor = groups_processor
         .with_report_evidence(Arc::clone(&report_evidence), config_dir.to_path_buf())
         .with_relay_invites(relay_invites.clone(), config_dir.to_path_buf());
@@ -631,7 +665,8 @@ pub async fn run_server(
     if let Some(n) = settings.global_rate_limit_per_minute {
         info!("Global rate limit: {} events/minute", n);
     }
-    let rate_limiter = crate::connection_budget::ConnectionBudget::new(per_conn_quota, global_quota);
+    let rate_limiter =
+        crate::connection_budget::ConnectionBudget::new(per_conn_quota, global_quota);
     let search_capability = SearchCapabilityMiddleware::new(settings.enable_indexed_search);
 
     // Group discovery arrives as `{"kinds":[39000]}`, which matches no index in
@@ -831,6 +866,8 @@ pub async fn run_server(
 
     // Create a unified handler that supports both WebSocket and HTTP on the same route
     let root_handler = {
+        let moderation_state = app_state.clone();
+        let moderators = Arc::new(moderator_keys);
         let handler_factory = handler_factory.clone();
         let relay_info = _relay_info.clone();
         move |ws: Option<WebSocketUpgrade>,
@@ -839,6 +876,8 @@ pub async fn run_server(
             let handler_factory = handler_factory.clone();
             let relay_info = relay_info.clone();
             let obelisk_capability = obelisk_capability.clone();
+            let moderation_state = moderation_state.clone();
+            let moderators = moderators.clone();
             let retention_advertisement = retention_advertisement.clone();
             let connection_config = connection_config.clone();
             let connection_limiter = Arc::clone(&connection_limiter);
@@ -878,10 +917,13 @@ pub async fn run_server(
                     None => {
                         // Check for NIP-11 JSON request
                         if accepts_nostr_json(&headers) {
+                            let mut editors = admin::current_admin_pubkeys(&moderation_state);
+                            editors.extend_from_slice(&moderators);
                             return relay_info_response(
                                 &relay_info,
                                 obelisk_capability.as_ref(),
                                 retention_advertisement.clone(),
+                                &editors,
                             );
                         }
 
@@ -1062,7 +1104,7 @@ mod tests {
 
     #[test]
     fn relay_info_response_uses_nip11_content_type() {
-        let response = relay_info_response(&test_relay_info(), None, None);
+        let response = relay_info_response(&test_relay_info(), None, None, &[]);
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
@@ -1117,6 +1159,7 @@ mod tests {
         };
         let relay_info = test_relay_info();
         let body = RelayInfoWithObelisk {
+            channel_moderation: ChannelModeration::new(&relay_info.pubkey, &[]),
             relay_info: &relay_info,
             obelisk: Some(&capability),
             retention: None,

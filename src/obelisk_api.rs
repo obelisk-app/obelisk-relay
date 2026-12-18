@@ -165,11 +165,10 @@ fn authenticate_nip98(
 ) -> Result<ObeliskReadContext, Response> {
     let pubkey = verify_nip98(state, headers, uri, method)?;
 
-    if !state.whitelist.is_empty()
-        && !state.whitelist.contains(&pubkey)
-        && pubkey != state.relay_public_key
-        && !state.admin_pubkeys.contains(&pubkey)
-    {
+    let admins = crate::admin::current_admin_pubkeys(state);
+    if !state.whitelist.admits(Some(&pubkey), |pk| {
+        *pk == state.relay_public_key || admins.contains(pk)
+    }) {
         return Err(error(
             StatusCode::FORBIDDEN,
             "Pubkey is not whitelisted on this relay",
@@ -179,7 +178,7 @@ fn authenticate_nip98(
     Ok(ObeliskReadContext {
         pubkey,
         relay_pubkey: state.relay_public_key,
-        admin_pubkeys: state.admin_pubkeys.clone(),
+        admin_pubkeys: admins,
     })
 }
 

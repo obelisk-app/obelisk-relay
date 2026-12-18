@@ -69,6 +69,7 @@ pub struct GroupsRelayProcessor {
     groups: Arc<Groups>,
     relay_pubkey: PublicKey,
     admin_pubkeys: Vec<PublicKey>,
+    pub(crate) moderator_pubkeys: Vec<PublicKey>,
     whitelist: Whitelist,
     /// Optional per-pubkey rate limiter. None disables per-pubkey rate limiting.
     /// Kept as the fallback bucket for tiers with no entry of their own.
@@ -119,6 +120,7 @@ impl GroupsRelayProcessor {
             groups,
             relay_pubkey,
             admin_pubkeys,
+            moderator_pubkeys: Vec::new(),
             whitelist,
             pubkey_limiter: None,
             tier_limiters: None,
@@ -397,7 +399,7 @@ impl GroupsRelayProcessor {
     }
 
     fn is_relay_admin(&self, pubkey: &PublicKey) -> bool {
-        *pubkey == self.relay_pubkey || self.admin_pubkeys.contains(pubkey)
+        *pubkey == self.relay_pubkey || crate::admin::is_admin_pubkey(&self.admin_pubkeys, pubkey)
     }
 
     /// Get a reference to the groups state manager
@@ -556,6 +558,9 @@ impl EventProcessor for GroupsRelayProcessor {
         if event.kind.as_u16() == KIND_RELAY_CLAIM {
             return Ok(false);
         }
+        if ADDRESSABLE_EVENT_KINDS.contains(&event.kind) && event.pubkey != self.relay_pubkey {
+            return Ok(false);
+        }
         if event.kind.as_u16() == KIND_VOICE_SIGNAL_25050 {
             let mut recipients = event.tags.public_keys().peekable();
             // Untargeted signalling keeps the default behaviour; only an
@@ -677,6 +682,20 @@ impl EventProcessor for GroupsRelayProcessor {
         }
 
         let subdomain = context.subdomain.clone();
+        let event_id = event.id;
+        let group_write = event.tags.find(TagKind::h()).is_some();
+        if ADDRESSABLE_EVENT_KINDS.contains(&event.kind) && event.pubkey != self.relay_pubkey {
+            return Err(relay_builder::Error::event_error(
+                "channel-denied: relay state is read only",
+                event.id,
+            ));
+        }
+        if group_write && event.tags.filter(TagKind::h()).count() != 1 {
+            return Err(relay_builder::Error::event_error(
+                "channel-action: ambiguous channel",
+                event.id,
+            ));
+        }
 
         // Snapshot what this report points at, now, while it still exists.
         if event.kind == crate::reports::KIND_REPORT_1984 {
@@ -701,6 +720,81 @@ impl EventProcessor for GroupsRelayProcessor {
             )]);
         }
 
+        if event.kind == KIND_GROUP_SET_ROLES_9006
+            && event.tags.find(TagKind::custom("channel-action")).is_some()
+        {
+            if context.authed_pubkey != Some(event.pubkey) {
+                return Err(relay_builder::Error::event_error(
+                    "channel-denied: authenticate as signer",
+                    event.id,
+                ));
+            }
+            // Reject re-submission before touching the live group. A duplicate
+            // refused only at storage could undo a later revoke or unban.
+            let seen = self
+                .groups
+                .database()
+                .query(vec![Filter::new().id(event.id).limit(1)], &subdomain)
+                .await
+                .map_err(|e| relay_builder::Error::internal(e.to_string()))?;
+            if !seen.is_empty() {
+                return Err(relay_builder::Error::event_error(
+                    "channel-action: already applied",
+                    event.id,
+                ));
+            }
+        }
+        let events_to_save = self
+            .dispatch(event, subdomain)
+            .await
+            .map_err(|err| match err {
+                relay_builder::Error::Notice { message, .. }
+                | relay_builder::Error::Restricted { message, .. }
+                    if group_write =>
+                {
+                    let code = if message.contains("last admin")
+                        || message.contains("at least one admin")
+                    {
+                        "channel-last-admin"
+                    } else if message == "channel-banned" {
+                        "channel-banned"
+                    } else {
+                        "channel-denied"
+                    };
+                    relay_builder::Error::event_error(format!("{code}: {message}"), event_id)
+                }
+                other => other,
+            })?;
+        // Upstream buffers unsigned replaceables by (author, kind, scope),
+        // dropping other channels' d-tags. Sign only our generated snapshots
+        // here so they take the ordered save-and-broadcast path. Keep the
+        // original client command first: it owns the event-specific ACK.
+        let mut events_to_save = events_to_save;
+        if let Some(keys) = self.groups.state_signer.get() {
+            for command in &mut events_to_save {
+                if let StoreCommand::SaveUnsignedEvent(event, scope, None) = command {
+                    if event.pubkey == self.relay_pubkey
+                        && ADDRESSABLE_EVENT_KINDS.contains(&event.kind)
+                    {
+                        let signed = event
+                            .clone()
+                            .sign_with_keys(keys)
+                            .map_err(|e| relay_builder::Error::internal(e.to_string()))?;
+                        *command =
+                            StoreCommand::SaveSignedEvent(Box::new(signed), scope.clone(), None);
+                    }
+                }
+            }
+        }
+        if let Some(obelisk_index) = &self.obelisk_index {
+            obelisk_index.apply_store_commands(&events_to_save);
+        }
+        Ok(events_to_save)
+    }
+}
+
+impl GroupsRelayProcessor {
+    async fn dispatch(&self, event: Event, subdomain: Arc<Scope>) -> Result<Vec<StoreCommand>> {
         let events_to_save = match event.kind {
             k if k == KIND_GROUP_CREATE_9007 => {
                 debug!(target: "groups_relay_logic", "Processing group create event: id={}", event.id);
@@ -727,8 +821,10 @@ impl EventProcessor for GroupsRelayProcessor {
 
             k if k == KIND_GROUP_EDIT_METADATA_9002 => {
                 debug!(target: "groups_relay_logic", "Processing group edit metadata event: id={}", event.id);
+                let public_editor = self.moderator_pubkeys.contains(&event.pubkey)
+                    || self.is_relay_admin(&event.pubkey);
                 self.groups
-                    .handle_edit_metadata(Box::new(event), &subdomain)?
+                    .edit_metadata_as(Box::new(event), &subdomain, public_editor)?
             }
 
             k if k == KIND_GROUP_USER_JOIN_REQUEST_9021 => {
@@ -794,10 +890,6 @@ impl EventProcessor for GroupsRelayProcessor {
                 )]
             }
         };
-
-        if let Some(obelisk_index) = &self.obelisk_index {
-            obelisk_index.apply_store_commands(&events_to_save);
-        }
 
         debug!(target: "groups_relay_logic", "Returning {} store commands from handle_event", events_to_save.len());
         Ok(events_to_save)

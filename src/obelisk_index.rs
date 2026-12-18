@@ -138,6 +138,7 @@ impl ObeliskIndex {
         group_id: &str,
     ) -> Result<IndexedGroup, Error> {
         let state_filter = Filter::new()
+            .author(self.relay_keys.public_key())
             .kinds(state_kinds())
             .custom_tag(
                 SingleLetterTag::lowercase(Alphabet::D),
@@ -321,7 +322,9 @@ impl ObeliskIndex {
                 since: if high_water == 0 {
                     generated_at
                 } else {
-                    high_water
+                    // Burst roster revisions can lead the wall clock. Never
+                    // skip messages sent immediately after this bootstrap.
+                    high_water.min(generated_at)
                 },
             },
             scopes,

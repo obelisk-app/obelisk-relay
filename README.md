@@ -217,6 +217,8 @@ relay:
     - "hex_pubkey_here"
 ```
 
+For public channel editors, channel bans, membership verification and rollout, see [Channel moderation v1](docs/channel-moderation.md).
+
 ## Supported NIPs
 
 NIP-01 · NIP-09 (deletion) · NIP-11 (relay info) · **NIP-29 (relay-based

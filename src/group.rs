@@ -485,7 +485,7 @@ impl Invite {
     }
 
     pub fn is_expired(&self, now: Timestamp) -> bool {
-        self.expires_at.is_some_and(|expiry| now > expiry)
+        self.expires_at.is_some_and(|expiry| now >= expiry)
     }
 
     /// Whether this invite may be redeemed right now.
@@ -541,6 +541,14 @@ pub struct Group {
     pub id: String,
     pub metadata: GroupMetadata,
     pub members: HashMap<PublicKey, GroupMember>,
+    #[serde(default)]
+    pub editors: HashSet<PublicKey>,
+    #[serde(default)]
+    pub banned: HashSet<PublicKey>,
+    // A Nostr address can only advance once per timestamp. Allocate revisions
+    // while the group is locked, before concurrent tasks can reorder saves.
+    #[serde(skip)]
+    state_clock: std::sync::Arc<parking_lot::Mutex<HashMap<Kind, u64>>>,
     pub join_requests: HashSet<PublicKey>,
     pub invites: HashMap<String, Invite>,
     pub roles: HashSet<GroupRole>,
@@ -555,6 +563,9 @@ impl Default for Group {
         Self {
             id: "".to_string(),
             metadata: GroupMetadata::new("".to_string()),
+            state_clock: Default::default(),
+            editors: HashSet::new(),
+            banned: HashSet::new(),
             members: HashMap::new(),
             join_requests: HashSet::new(),
             invites: HashMap::new(),
@@ -689,6 +700,9 @@ impl Group {
         Self {
             id: id.clone(),
             metadata: GroupMetadata::new(id),
+            state_clock: Default::default(),
+            editors: HashSet::new(),
+            banned: HashSet::new(),
             members: HashMap::new(),
             join_requests: HashSet::new(),
             invites: HashMap::new(),
@@ -867,6 +881,10 @@ impl Group {
         let snapshot = self.snapshot_membership();
 
         for member in group_members {
+            if self.banned.contains(&member.pubkey) {
+                self.restore_membership(&snapshot);
+                return Err(Error::notice("channel-banned"));
+            }
             self.join_requests.remove(&member.pubkey);
 
             // If the member exists, check if we're removing the last admin
@@ -893,6 +911,11 @@ impl Group {
             return Err(err);
         }
 
+        self.editors.retain(|key| {
+            self.members
+                .get(key)
+                .is_some_and(|m| !m.is(GroupRole::Admin))
+        });
         Ok(())
     }
 
@@ -1015,6 +1038,7 @@ impl Group {
             return Err(err);
         }
 
+        self.editors.retain(|key| self.members.contains_key(key));
         let mut events = vec![StoreCommand::SaveSignedEvent(
             members_event,
             self.scope.clone(),
@@ -1039,17 +1063,123 @@ impl Group {
     }
 
     pub fn set_metadata(&mut self, event: &Event, relay_pubkey: &PublicKey) -> Result<(), Error> {
+        self.edit_metadata(event, relay_pubkey, false)
+    }
+
+    pub(crate) fn edit_metadata(
+        &mut self,
+        event: &Event,
+        relay_pubkey: &PublicKey,
+        public_editor: bool,
+    ) -> Result<(), Error> {
         if event.kind != KIND_GROUP_EDIT_METADATA_9002 {
             return Err(Error::notice("Invalid event kind for set metadata"));
         }
 
         if !self.can_edit_metadata(&event.pubkey, relay_pubkey) {
-            return Err(Error::notice("User cannot edit metadata"));
+            let delegated = self.editors.contains(&event.pubkey) && self.is_member(&event.pubkey);
+            let public = public_editor && !self.metadata.private && !self.metadata.hidden;
+            if self.banned.contains(&event.pubkey) || !(delegated || public) {
+                return Err(Error::event_error(
+                    "channel-denied: User cannot edit metadata",
+                    event.id,
+                ));
+            }
+            // Validate the entire patch before mutating anything. In particular,
+            // do not feed arbitrary extension tags into the metadata passthrough.
+            let mut fields = HashSet::new();
+            for tag in event.tags.iter() {
+                let parts = tag.as_slice();
+                if parts.len() != 2
+                    || !matches!(
+                        parts[0].as_str(),
+                        "name" | "about" | "picture" | "h" | "client"
+                    )
+                    || !fields.insert(parts[0].as_str())
+                {
+                    return Err(Error::event_error(
+                        "channel-fields: only name, about and picture may be edited",
+                        event.id,
+                    ));
+                }
+            }
+            if !event.content.is_empty()
+                || !fields
+                    .iter()
+                    .any(|k| matches!(*k, "name" | "about" | "picture"))
+            {
+                return Err(Error::event_error("channel-fields: invalid edit", event.id));
+            }
+            for tag in event.tags.iter() {
+                let parts = tag.as_slice();
+                match parts[0].as_str() {
+                    "name" => self.metadata.name = parts[1].clone(),
+                    "about" => self.metadata.about = Some(parts[1].clone()),
+                    "picture" => self.metadata.picture = Some(parts[1].clone()),
+                    _ => (),
+                }
+            }
+            self.update_state();
+            return Ok(());
         }
 
         self.metadata.apply_tags(event);
         self.update_state();
         Ok(())
+    }
+
+    /// An extension without p tags: older 9006 handlers cannot accidentally
+    /// demote a target when they don't understand the requested action.
+    fn channel_action(
+        &mut self,
+        event: Box<Event>,
+        relay_pubkey: &PublicKey,
+    ) -> Result<Vec<StoreCommand>, Error> {
+        let invalid = || Error::event_error("channel-action: invalid target or action", event.id);
+        let mut actions = event.tags.filter(TagKind::custom("channel-action"));
+        let [_, action, target, relay] = actions.next().ok_or_else(invalid)?.as_slice() else {
+            return Err(invalid());
+        };
+        let key = PublicKey::from_hex(target).map_err(|_| invalid())?;
+        if actions.next().is_some()
+            || event.tags.filter(TagKind::h()).count() != 1
+            || event.tags.find(TagKind::p()).is_some()
+            || relay != &relay_pubkey.to_hex()
+            || key == event.pubkey
+            || key == *relay_pubkey
+            || self.is_admin(&key)
+        {
+            return Err(invalid());
+        }
+        match action.as_str() {
+            "grant-editor" if self.is_member(&key) => {
+                self.editors.insert(key);
+            }
+            "revoke-editor" => {
+                self.editors.remove(&key);
+            }
+            "ban" => {
+                self.editors.remove(&key);
+                self.members.remove(&key);
+                self.join_requests.remove(&key);
+                self.banned.insert(key);
+            }
+            "unban" => {
+                self.banned.remove(&key);
+            }
+            _ => return Err(invalid()),
+        }
+        drop(actions);
+        self.update_roles();
+        self.update_state();
+        Ok(vec![
+            StoreCommand::SaveSignedEvent(event, self.scope.clone(), None),
+            StoreCommand::SaveUnsignedEvent(
+                self.generate_members_event(relay_pubkey),
+                self.scope.clone(),
+                None,
+            ),
+        ])
     }
 
     /// Changes the roles of one or more group members.
@@ -1081,10 +1211,19 @@ impl Group {
         if !self.can_edit_members(&event.pubkey, relay_pubkey) {
             return Err(Error::notice("User is not authorized to set roles"));
         }
+        if event.tags.find(TagKind::custom("channel-action")).is_some() {
+            return self.channel_action(event, relay_pubkey);
+        }
 
         let current_admins = self.admin_pubkeys();
         for tag in event.tags.filter(TagKind::p()) {
             let member = GroupMember::try_from(tag)?;
+            if !self.is_member(&member.pubkey) {
+                return Err(Error::event_error(
+                    "channel-action: target is not a member",
+                    event.id,
+                ));
+            }
             if current_admins.len() == 1
                 && current_admins.contains(&member.pubkey)
                 && !member.roles.contains(&GroupRole::Admin)
@@ -1115,6 +1254,11 @@ impl Group {
             return Err(err);
         }
 
+        self.editors.retain(|key| {
+            self.members
+                .get(key)
+                .is_some_and(|m| !m.is(GroupRole::Admin))
+        });
         let roles_event = self.generate_roles_event(relay_pubkey);
         let members_event = self.generate_members_event(relay_pubkey);
         // Clients and startup recovery use 39001, not just the member list.
@@ -1128,151 +1272,53 @@ impl Group {
         ])
     }
 
-    /// Processes a join request for the group.
-    ///
-    /// This method handles join requests in different ways depending on the group type and request:
-    /// 1. If user is already a member: Returns Ok(false) without any changes
-    /// 2. For open groups: Automatically adds the user as a member
-    /// 3. For closed groups with invite: Adds user with roles from invite
-    /// 4. For closed groups without invite: Adds user to join requests
-    ///
-    /// # Arguments
-    /// * `event` - The join request event containing:
-    ///   - The pubkey of the user requesting to join
-    ///   - Optional invite code in the 'code' tag
-    ///
-    /// # Returns
-    /// * `Ok(true)` - User was successfully added as a member
-    /// * `Ok(false)` - User was added to join requests or is already a member
-    /// * `Err` - Invalid event kind or other error
+    /// Only a code-free request to a closed channel can become pending.
+    /// Reject invalid credentials without storing them or consuming a slot.
     pub fn join_request(
         &mut self,
         event: Box<Event>,
         relay_pubkey: &PublicKey,
     ) -> Result<Vec<StoreCommand>, Error> {
-        // println!("[join_request] Starting join request processing");
         if event.kind != KIND_GROUP_USER_JOIN_REQUEST_9021 {
-            // println!("[join_request] Invalid event kind: {}", event.kind);
             return Err(Error::notice(format!(
                 "Invalid event kind for join request {}",
                 event.kind
             )));
         }
 
+        if self.banned.contains(&event.pubkey) {
+            return Err(Error::event_error("channel-banned", event.id));
+        }
         // If user is already a member, reject with NIP-29 compliant error
         if self.members.contains_key(&event.pubkey) {
             info!("User {} is already a member", event.pubkey);
             return Err(Error::duplicate("User is already a member"));
         }
 
-        // println!(
-        //     "[join_request] Checking if group is closed: {}",
-        //     self.metadata.closed
-        // );
-        if !self.metadata.closed {
-            // println!(
-            //     "[join_request] Public group, adding member {}",
-            //     event.pubkey
-            // );
-            info!("Public group, adding member {}", event.pubkey);
-            self.members
-                .entry(event.pubkey)
-                .or_insert(GroupMember::new_member(event.pubkey));
-            self.join_requests.remove(&event.pubkey);
+        let mut codes = event.tags.filter(TagKind::custom("code"));
+        let code_tag = codes.next();
+        if codes.next().is_some() || code_tag.is_some_and(|t| t.as_slice().len() != 2) {
+            return Err(Error::event_error("channel-invite-invalid", event.id));
+        }
+        drop(codes);
+        if let Some(tag) = code_tag {
+            let invite = self
+                .invites
+                .get_mut(&tag.as_slice()[1])
+                .filter(|i| i.can_use())
+                .ok_or_else(|| Error::event_error("channel-invite-invalid", event.id))?;
+            invite.mark_used(event.pubkey, event.created_at);
+        } else if self.metadata.closed {
+            self.join_requests.insert(event.pubkey);
             self.update_state();
-            // println!("[join_request] Creating commands for open group join");
-            return self.create_join_request_commands(true, event, relay_pubkey);
+            return self.create_join_request_commands(false, event, relay_pubkey);
         }
-
-        // println!("[join_request] Checking for invite code");
-        let code = event
-            .tags
-            .find(TagKind::custom("code"))
-            .and_then(|t| t.content());
-
-        // println!("[join_request] Invite code: {:?}", code);
-
-        // First determine if we have a valid invite, and if so, collect the necessary data
-        // without holding a mutable reference to the invite
-        let invite_data = match code {
-            Some(code) => {
-                // println!("[join_request] Looking up invite with code: {}", code);
-                if let Some(invite) = self.invites.get(code) {
-                    // println!("[join_request] Invite found, can_use={}", invite.can_use());
-                    // Only collect the data we need and release the reference
-                    let can_use = invite.can_use();
-                    let reusable = invite.reusable;
-                    let roles = invite.roles.clone();
-
-                    // Return the data we need
-                    Some((code, can_use, reusable, roles))
-                } else {
-                    // println!("[join_request] Invite not found");
-                    None
-                }
-            }
-            None => {
-                // println!("[join_request] No invite code provided");
-                None
-            }
-        };
-
-        match invite_data {
-            // Valid invite that can be used
-            Some((invite_code, true, _reusable, roles)) => {
-                // println!(
-                //     "[join_request] Invite code matched, adding member {}",
-                //     event.pubkey
-                // );
-                info!("Invite code matched, adding member {}", event.pubkey);
-
-                // Count the use for every invite. This used to run only for
-                // single-use invites, so a reusable invite's `uses` never moved
-                // and its `max_uses` was never reached.
-                if let Some(invite) = self.invites.get_mut(invite_code) {
-                    invite.mark_used(event.pubkey, event.created_at);
-                }
-
-                // Add the member with the roles we collected earlier
-                self.members
-                    .insert(event.pubkey, GroupMember::new(event.pubkey, roles));
-                self.join_requests.remove(&event.pubkey);
-
-                // println!("[join_request] Updating state...");
-                self.update_state();
-                // println!("[join_request] Creating commands for join with invite");
-                self.create_join_request_commands(true, event, relay_pubkey)
-            }
-            // Invite exists but cannot be used (already used and not reusable)
-            Some((_, false, _, _)) => {
-                // println!(
-                //     "[join_request] Invite already used, adding join request for {}",
-                //     event.pubkey
-                // );
-                info!(
-                    "Invite already used, adding join request for {}",
-                    event.pubkey
-                );
-                self.join_requests.insert(event.pubkey);
-                self.update_state();
-                // println!("[join_request] Creating commands for adding to join requests");
-                self.create_join_request_commands(false, event, relay_pubkey)
-            }
-            // No matching invite code
-            None => {
-                // println!(
-                //     "[join_request] Invite not found, adding join request for {}",
-                //     event.pubkey
-                // );
-                info!("Invite not found, adding join request for {}", event.pubkey);
-                self.join_requests.insert(event.pubkey);
-                self.update_state();
-                // println!(
-                //     "[join_request] Creating commands for adding to join requests (no invite)"
-                // );
-                self.create_join_request_commands(false, event, relay_pubkey)
-            }
-        }
+        // Invitation redemption conveys membership only, even after replay.
+        self.members
+            .insert(event.pubkey, GroupMember::new_member(event.pubkey));
+        self.join_requests.remove(&event.pubkey);
+        self.update_state();
+        self.create_join_request_commands(true, event, relay_pubkey)
     }
 
     /// Handles group management events (add/remove users).
@@ -1288,6 +1334,9 @@ impl Group {
         let event_kind = event.kind;
         let event_id = event.id;
 
+        if self.banned.contains(&event.pubkey) {
+            return Err(Error::event_error("channel-banned", event_id));
+        }
         // Check broadcast restrictions first
         if self.metadata.is_broadcast
             && !is_admin
@@ -1401,7 +1450,6 @@ impl Group {
             return Err(Error::notice("User is not authorized to create invites"));
         }
 
-        info!("Creating invite with code: {:?}", invite_event.tags);
         let invite_code = invite_event
             .tags
             .find(TagKind::custom("code"))
@@ -1497,6 +1545,7 @@ impl Group {
         }
 
         let removed = self.members.remove(&event.pubkey).is_some();
+        self.editors.remove(&event.pubkey);
         self.update_state();
 
         if removed {
@@ -1567,6 +1616,15 @@ impl Group {
 
         // Handle based on event kind
         if event.kind == KIND_GROUP_MEMBERS_39002 {
+            let keys = |name: &'static str| {
+                event
+                    .tags
+                    .filter(TagKind::custom(name))
+                    .filter_map(|t| PublicKey::from_hex(t.content()?).ok())
+                    .collect()
+            };
+            self.editors = keys("editor");
+            self.banned = keys("banned");
             // Kind 39002: Members list without roles
             // For each pubkey listed, ensure they have at least the Member role
             for (pubkey, _) in pubkey_and_roles {
@@ -1627,8 +1685,10 @@ impl Group {
             if let Some(invite) = self.invites.get_mut(code) {
                 invite.mark_used(event.pubkey, event.created_at);
             }
+            // A redeemed invite isn't a pending request after leave or kick.
+            return Ok(());
         }
-        if !self.members.contains_key(&event.pubkey) {
+        if !self.members.contains_key(&event.pubkey) && !self.banned.contains(&event.pubkey) {
             self.join_requests.insert(event.pubkey);
             self.update_timestamps(event);
         }
@@ -1647,15 +1707,7 @@ impl Group {
                 .iter()
                 .any(|t| t.kind() == TagKind::custom("reusable"));
 
-            let roles = event
-                .tags
-                .iter()
-                .filter(|t| t.kind() == TagKind::custom("role"))
-                .filter_map(|t| t.content())
-                .map(|r| GroupRole::from_str(r).unwrap_or(GroupRole::Member))
-                .collect();
-
-            let mut invite = Invite::new(event.id, roles);
+            let mut invite = Invite::new(event.id, HashSet::from([GroupRole::Member]));
             invite.reusable = is_reusable;
             Self::apply_invite_limits(
                 &mut invite,
@@ -1712,6 +1764,19 @@ impl Group {
         }
         // Always update updated_at to the latest timestamp
         self.updated_at = std::cmp::max(self.updated_at, event.created_at);
+    }
+
+    pub(crate) fn remember_state_time(&self, kind: Kind, at: Timestamp) {
+        let mut clock = self.state_clock.lock();
+        let last = clock.entry(kind).or_default();
+        *last = (*last).max(at.as_secs());
+    }
+
+    fn next_state_time(&self, kind: Kind) -> Timestamp {
+        let mut clock = self.state_clock.lock();
+        let last = clock.entry(kind).or_default();
+        *last = Timestamp::now().as_secs().max(last.saturating_add(1));
+        Timestamp::from(*last)
     }
 
     /// Generates all membership-related events for the group
@@ -1811,7 +1876,7 @@ impl Group {
 
         Ok(UnsignedEvent::new(
             *relay_pubkey,
-            Timestamp::now_with_supplier(&Instant::now()),
+            self.next_state_time(KIND_GROUP_ADMINS_39001),
             KIND_GROUP_ADMINS_39001,
             tags,
             "".to_string(),
@@ -1828,10 +1893,16 @@ impl Group {
         for pubkey in members {
             tags.push(Tag::public_key(*pubkey));
         }
+        for key in &self.editors {
+            tags.push(Tag::custom(TagKind::custom("editor"), [key.to_hex()]));
+        }
+        for key in &self.banned {
+            tags.push(Tag::custom(TagKind::custom("banned"), [key.to_hex()]));
+        }
 
         UnsignedEvent::new(
             *relay_pubkey,
-            Timestamp::now_with_supplier(&Instant::now()),
+            self.next_state_time(KIND_GROUP_MEMBERS_39002),
             KIND_GROUP_MEMBERS_39002,
             tags,
             "".to_string(),
@@ -1935,7 +2006,7 @@ impl Group {
 
         UnsignedEvent::new(
             *pubkey,
-            Timestamp::now_with_supplier(&Instant::now()),
+            self.next_state_time(KIND_GROUP_METADATA_39000),
             KIND_GROUP_METADATA_39000,
             tags,
             "".to_string(),
@@ -1962,7 +2033,7 @@ impl Group {
 
         UnsignedEvent::new(
             *pubkey,
-            Timestamp::now_with_supplier(&Instant::now()),
+            self.next_state_time(KIND_GROUP_ROLES_39003),
             KIND_GROUP_ROLES_39003,
             tags,
             "List of roles supported by this group".to_string(),
@@ -2065,6 +2136,14 @@ impl Group {
         relay_pubkey: &PublicKey,
         event: &Event,
     ) -> Result<bool, Error> {
+        // A successful 9021 can carry the same reusable secret as a 9009.
+        // Neither is public history, even in a discoverable channel.
+        if event.kind == KIND_GROUP_CREATE_INVITE_9009
+            || (event.kind == KIND_GROUP_USER_JOIN_REQUEST_9021
+                && event.tags.find(TagKind::custom("code")).is_some())
+        {
+            return Ok(authed_pubkey.is_some_and(|pk| pk == *relay_pubkey || self.is_admin(&pk)));
+        }
         // `hidden` controls relay-generated metadata discovery independently
         // from `private`, which controls group content reads.
         if ADDRESSABLE_EVENT_KINDS.contains(&event.kind) {
@@ -2097,15 +2176,6 @@ impl Group {
             debug!(
                 "Relay pubkey {} can see event {}, kind {}",
                 relay_pubkey, event.id, event.kind
-            );
-            return Ok(true);
-        }
-
-        // You can see your own events
-        if *authed_pubkey == event.pubkey {
-            debug!(
-                "User {} can see their own event {}, kind {}",
-                authed_pubkey, event.id, event.kind
             );
             return Ok(true);
         }
@@ -2525,7 +2595,8 @@ mod tests {
 
         let late = join_with_code(&group_id, code).await;
         let late_pk = late.pubkey;
-        group.join_request(late, &admin_keys.public_key()).unwrap();
+        assert!(group.join_request(late, &admin_keys.public_key()).is_err());
+        assert!(!group.join_requests.contains(&late_pk));
         assert!(
             !group.members.contains_key(&late_pk),
             "the third join must not get in on a two-use invite"
@@ -2906,14 +2977,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_event_visibility() {
+    async fn private_authorship_does_not_replace_membership() {
         let (admin_keys, member_keys, _) = create_test_keys().await;
-        let (group, group_id) = create_test_group(&admin_keys).await;
+        let (mut group, group_id) = create_test_group(&admin_keys).await;
 
         let tags = vec![Tag::custom(TagKind::h(), [&group_id])];
         let event = create_test_event(&member_keys, 11, tags).await;
-
+        group.add_pubkey(member_keys.public_key()).unwrap();
         assert!(group
+            .can_see_event(
+                &Some(member_keys.public_key()),
+                &admin_keys.public_key(),
+                &event
+            )
+            .unwrap());
+        group.members.remove(&member_keys.public_key());
+        assert!(!group
             .can_see_event(
                 &Some(member_keys.public_key()),
                 &admin_keys.public_key(),
@@ -3976,11 +4055,9 @@ mod tests {
         let join_event2 = create_test_event(&user2_keys, 9021, join_tags2).await;
 
         let result2 = group.join_request(Box::new(join_event2), &relay_keys.public_key());
-        assert!(result2.is_ok());
-
-        // Second user should be added to join_requests instead of members
+        assert!(result2.is_err());
         assert!(!group.is_member(&user2_keys.public_key()));
-        assert!(group.join_requests.contains(&user2_keys.public_key()));
+        assert!(!group.join_requests.contains(&user2_keys.public_key()));
     }
 
     #[tokio::test]

@@ -70,6 +70,7 @@ pub struct GroupsRelayProcessor {
     relay_pubkey: PublicKey,
     admin_pubkeys: Vec<PublicKey>,
     pub(crate) moderator_pubkeys: Vec<PublicKey>,
+    pub(crate) layout_address: String,
     whitelist: Whitelist,
     /// Optional per-pubkey rate limiter. None disables per-pubkey rate limiting.
     /// Kept as the fallback bucket for tiers with no entry of their own.
@@ -121,6 +122,7 @@ impl GroupsRelayProcessor {
             relay_pubkey,
             admin_pubkeys,
             moderator_pubkeys: Vec::new(),
+            layout_address: String::new(),
             whitelist,
             pubkey_limiter: None,
             tier_limiters: None,
@@ -684,6 +686,77 @@ impl EventProcessor for GroupsRelayProcessor {
         let subdomain = context.subdomain.clone();
         let event_id = event.id;
         let group_write = event.tags.find(TagKind::h()).is_some();
+        if event.kind == Kind::from(30078u16)
+            && event.tags.iter().any(|t| {
+                let v = t.as_slice();
+                v[0] == "d" && v.get(1).is_some_and(|s| s.starts_with("obelisk:layout:"))
+            })
+        {
+            let denied = || {
+                relay_builder::Error::event_error(
+                    "layout-denied: invalid authority or layout",
+                    event_id,
+                )
+            };
+            if context.authed_pubkey != Some(event.pubkey)
+                || !(self.is_relay_admin(&event.pubkey)
+                    || self.moderator_pubkeys.contains(&event.pubkey))
+                || !event.content.is_empty()
+                || event.tags.len() > 2048
+                || Timestamp::now()
+                    .as_secs()
+                    .abs_diff(event.created_at.as_secs())
+                    > 120
+                || event.verify().is_err()
+            {
+                return Err(denied());
+            }
+            let mut address = false;
+            let mut seen = std::collections::HashSet::new();
+            for tag in event.tags.iter() {
+                match tag.as_slice() {
+                    [k, d] if k == "d" && !address && d == &self.layout_address => address = true,
+                    [k, id, value, pos]
+                        if (k == "category" || k == "channel")
+                            && !id.is_empty()
+                            && id.len() <= 256
+                            && value.len() <= 512
+                            && pos.parse::<u32>().is_ok()
+                            && seen.insert((k, id)) =>
+                    {
+                        ()
+                    }
+                    _ => return Err(denied()),
+                }
+            }
+            if !address {
+                return Err(denied());
+            }
+            let scope = (*subdomain).clone();
+            if event.pubkey == self.relay_pubkey {
+                return Ok(vec![StoreCommand::SaveSignedEvent(
+                    Box::new(event),
+                    scope,
+                    None,
+                )]);
+            }
+            // Preserve the editor's signed request for its ACK. Only the service
+            // snapshot is authoritative for delegated edits after revocation.
+            let keys = self.groups.state_signer.get().ok_or_else(denied)?;
+            let snapshot = UnsignedEvent::new(
+                self.relay_pubkey,
+                Timestamp::now(),
+                event.kind,
+                event.tags.iter().cloned().collect::<Vec<_>>(),
+                "",
+            )
+            .sign_with_keys(keys)
+            .map_err(|e| relay_builder::Error::internal(e.to_string()))?;
+            return Ok(vec![
+                StoreCommand::SaveSignedEvent(Box::new(event), scope.clone(), None),
+                StoreCommand::SaveSignedEvent(Box::new(snapshot), scope, None),
+            ]);
+        }
         if ADDRESSABLE_EVENT_KINDS.contains(&event.kind) && event.pubkey != self.relay_pubkey {
             return Err(relay_builder::Error::event_error(
                 "channel-denied: relay state is read only",

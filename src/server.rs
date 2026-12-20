@@ -161,6 +161,7 @@ struct RelayInfoWithObelisk<'a> {
 #[derive(Serialize)]
 struct ChannelModeration {
     version: u8,
+    signed_layouts: bool,
     public_editors: Vec<String>,
 }
 
@@ -174,6 +175,7 @@ impl ChannelModeration {
             .collect();
         Self {
             version: 1,
+            signed_layouts: true,
             public_editors,
         }
     }
@@ -546,6 +548,10 @@ pub async fn run_server(
         .map(|key| PublicKey::from_hex(key))
         .collect::<Result<Vec<_>, _>>()?;
     groups_processor.moderator_pubkeys = moderator_keys.clone();
+    groups_processor.layout_address = format!(
+        "obelisk:layout:{}",
+        settings.relay_url.trim_end_matches('/')
+    );
     groups_processor = groups_processor
         .with_report_evidence(Arc::clone(&report_evidence), config_dir.to_path_buf())
         .with_relay_invites(relay_invites.clone(), config_dir.to_path_buf());

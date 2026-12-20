@@ -10,6 +10,12 @@ moderator_pubkeys: ["<64 hexadecimal characters>"]
 
 Remove the key and restart to revoke this configuration grant. Review independent channel grants separately. For relay administrators, remove runtime grants in the console and remove any matching configured administrator entry before restarting. A key still in configuration is admitted again at startup. A relay admin's existing private read access is distinct from permission to edit. For private or hidden channels, admit the person and delegate editing within that channel. Normal channel admins retain full management, including membership and access. Custom role strings and NIP-78 display badges never grant editing.
 
+## Shared categories (pending integration verification)
+
+`channel_moderation.signed_layouts: true` extends the public editor policy to category names, ordering and channel placement. Only an authenticated relay administrator, configured server moderator or the service identity itself can write the shared layout. A single-channel role is insufficient. NIP-11 contact alone grants no write access. Confirm the owner is an administrator before enabling this change.
+
+Send kind 30078 with empty content, one `d` equal to `obelisk:layout:<configured relay URL without trailing slash>`, and only `category` or `channel` tags of four fields each. The signer must match AUTH. The service signs a snapshot for readers. Check snapshot readback; the original ACK alone does not prove durability. All layout tags are shared, so never include confidential channel names or identifiers. Concurrent writes can conflict within a second. The old operator-only clients cannot display delegated updates.
+
 ## Client contract
 
 1. Read NIP-11. `channel_moderation.version = 1` advertises the extension independently of indexed bootstrap. `public_editors` contains lowercase SHA-256 digests of UTF-8 `<relay signing hex>:<account hex>`. This avoids listing raw admin keys, but anyone with a candidate key can check it. The digest enables UI discovery, never authorization. Use the NIP-11 `pubkey`, not `contact`, for the signing identity.

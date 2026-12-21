@@ -10,7 +10,7 @@ moderator_pubkeys: ["<64 hexadecimal characters>"]
 
 Remove the key and restart to revoke this configuration grant. Review independent channel grants separately. For relay administrators, remove runtime grants in the console and remove any matching configured administrator entry before restarting. A key still in configuration is admitted again at startup. A relay admin's existing private read access is distinct from permission to edit. For private or hidden channels, admit the person and delegate editing within that channel. Normal channel admins retain full management, including membership and access. Custom role strings and NIP-78 display badges never grant editing.
 
-## Shared categories (pending integration verification)
+## Shared categories
 
 `channel_moderation.signed_layouts: true` extends the public editor policy to category names, ordering and channel placement. Only an authenticated relay administrator, configured server moderator or the service identity itself can write the shared layout. A single-channel role is insufficient. NIP-11 contact alone grants no write access. Confirm the owner is an administrator before enabling this change.
 

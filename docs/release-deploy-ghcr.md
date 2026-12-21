@@ -6,6 +6,33 @@ pull the same GHCR release tag as amd64 hosts.
 
 ## Current Release
 
+The December 21 channel moderation release was built from `c6d679397599a1648e1317be7478b628c5495001`:
+
+```text
+Image:        ghcr.io/obelisk-app/obelisk-relay
+Release tag:  v2026.12.21-channel-moderation
+Commit tag:   c6d679397599
+Index digest: sha256:f367e486d2ddffa600191c56af18f48fbe02e4dd04839ca112da440688adcd20
+linux/amd64   sha256:d815c25d77223071a00a97ebf3f150f85090bf6103a64c9fb7091199d1559d6f
+linux/arm64   sha256:8100357ed712f8423ba24a4a9fe12c0e87e7ba4a099af9e46998b94a7338bf0b
+```
+
+Use the version tag or index digest. This publication left `latest` unchanged.
+Read [channel moderation and key rotation](channel-moderation.md) before upgrading.
+Back up the stopped database and configuration together. Check existing signed
+rosters and visibility before and after startup. Older binaries ignore moderator
+and ban tags; suspend writes and reconcile any changes before reverting.
+
+For this release, `--target relay-update` reuses the pinned October runtime
+and console, with only `/app/groups_relay` added. The cross-compiler runs
+on the build machine, so this target needs no target-platform emulation.
+Use the full build for console, storage tool, dependency or runtime changes.
+Pass `--build-arg GIT_SHA="$(git rev-parse HEAD)"` and a fixed UTC `BUILD_TIME`
+build argument to both the staging and multi-platform builds. Check that the
+published amd64 binary matches the staged executable before promotion.
+
+## Previous release
+
 The invite-allowance release published on 2026-10-29 is:
 
 ```text
@@ -23,7 +50,7 @@ linux/amd64 sha256:eb0027fb8f7b85be99a3a1b3168cf6cfb394774c6150420da6522d83e11cb
 linux/arm64 sha256:196ab7380dbbb99abf265489ba2ed1487e09bf013656b9f93749eddfac104dfc
 ```
 
-Public tags that point at the same multi-arch index:
+Public tags at the time of the October release:
 
 ```text
 ghcr.io/obelisk-app/obelisk-relay:v2026.10.29-invite-allowance

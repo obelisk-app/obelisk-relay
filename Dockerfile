@@ -88,8 +88,20 @@ ARG BUILD_TIME=
 ENV GIT_SHA=${GIT_SHA}
 ENV BUILD_TIME=${BUILD_TIME}
 
+FROM rust-builder AS relay-binary
 RUN . /cross-env.sh \
-    && cargo build --release --bins \
+    && cargo build --locked --release --bin groups_relay \
+    && mkdir -p /out \
+    && cp "target/$CARGO_BUILD_TARGET/release/groups_relay" /out/
+
+# For relay-only updates with unchanged console, storage tools and runtime.
+# Keep the base immutable. No target-platform RUN (or binfmt) is required.
+FROM ghcr.io/obelisk-app/obelisk-relay@sha256:7107218e40370ccbabc3a9c6ff5175ff7062c528310ec4d76c81be0dfb67af0d AS relay-update
+COPY --from=relay-binary /out/groups_relay /app/groups_relay
+
+FROM rust-builder AS all-binaries
+RUN . /cross-env.sh \
+    && cargo build --locked --release --bins \
     && mkdir -p /out \
     && cd "target/$CARGO_BUILD_TARGET/release" \
     && cp groups_relay delete_event add_original_relay lmdb_stat /out/
@@ -155,20 +167,20 @@ RUN apt-get update && apt-get install -y \
 WORKDIR /app
 
 # Copy all pre-built binaries and default config
-COPY --from=rust-builder /out/groups_relay ./groups_relay
-COPY --from=rust-builder /out/delete_event ./delete_event
-COPY --from=rust-builder /out/add_original_relay ./add_original_relay
+COPY --from=all-binaries /out/groups_relay ./groups_relay
+COPY --from=all-binaries /out/delete_event ./delete_event
+COPY --from=all-binaries /out/add_original_relay ./add_original_relay
 # The admin console shells out to this to measure free-list slack: LMDB forbids
 # opening the same environment twice in one process, so the running relay cannot
 # measure the database it is serving from.
-COPY --from=rust-builder /out/lmdb_stat ./lmdb_stat
+COPY --from=all-binaries /out/lmdb_stat ./lmdb_stat
 # console_dump requires console-dump feature, skipped for stability testing
 # COPY --from=rust-builder /usr/src/app/target/release/console_dump ./console_dump
 # Copy cargo-installed binaries
-COPY --from=rust-builder /out-tools/bin/export_import ./export_import
-COPY --from=rust-builder /out-tools/bin/negentropy_sync ./negentropy_sync
-COPY --from=rust-builder /out-tools/bin/nostr-lmdb-dump ./nostr-lmdb-dump
-COPY --from=rust-builder /out-tools/bin/nostr-lmdb-integrity ./nostr-lmdb-integrity
+COPY --from=all-binaries /out-tools/bin/export_import ./export_import
+COPY --from=all-binaries /out-tools/bin/negentropy_sync ./negentropy_sync
+COPY --from=all-binaries /out-tools/bin/nostr-lmdb-dump ./nostr-lmdb-dump
+COPY --from=all-binaries /out-tools/bin/nostr-lmdb-integrity ./nostr-lmdb-integrity
 COPY config/settings.yml ./config/
 COPY --from=frontend-builder /usr/src/app/frontend/dist ./frontend/dist
 

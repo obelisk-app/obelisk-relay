@@ -549,6 +549,8 @@ pub struct Group {
     // while the group is locked, before concurrent tasks can reorder saves.
     #[serde(skip)]
     state_clock: std::sync::Arc<parking_lot::Mutex<HashMap<Kind, u64>>>,
+    #[serde(skip)]
+    pub(crate) legacy_snapshots: HashMap<Kind, EventId>,
     pub join_requests: HashSet<PublicKey>,
     pub invites: HashMap<String, Invite>,
     pub roles: HashSet<GroupRole>,
@@ -564,6 +566,7 @@ impl Default for Group {
             id: "".to_string(),
             metadata: GroupMetadata::new("".to_string()),
             state_clock: Default::default(),
+            legacy_snapshots: Default::default(),
             editors: HashSet::new(),
             banned: HashSet::new(),
             members: HashMap::new(),
@@ -701,6 +704,7 @@ impl Group {
             id: id.clone(),
             metadata: GroupMetadata::new(id),
             state_clock: Default::default(),
+            legacy_snapshots: Default::default(),
             editors: HashSet::new(),
             banned: HashSet::new(),
             members: HashMap::new(),
@@ -1770,6 +1774,11 @@ impl Group {
         let mut clock = self.state_clock.lock();
         let last = clock.entry(kind).or_default();
         *last = (*last).max(at.as_secs());
+    }
+
+    pub(crate) fn is_current_legacy_snapshot(&self, event: &Event) -> bool {
+        self.legacy_snapshots.get(&event.kind) == Some(&event.id)
+            && self.state_clock.lock().get(&event.kind) == Some(&event.created_at.as_secs())
     }
 
     fn next_state_time(&self, kind: Kind) -> Timestamp {

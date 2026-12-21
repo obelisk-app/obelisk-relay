@@ -26,6 +26,16 @@ type ScopedGroupKey = (Scope, String);
 type ScopedGroupRef<'a> = Ref<'a, ScopedGroupKey, Group>;
 type ScopedGroupRefMut<'a> = RefMut<'a, ScopedGroupKey, Group>;
 
+/// Offline, operator-reviewed exception for a relay that rotated its key. Never
+/// trust a former signing key for arbitrary new events, even after a restart.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyGroupState {
+    pub relay: String,
+    pub pubkey: PublicKey,
+    pub events: BTreeSet<EventId>,
+}
+
 /// Event count for a single kind, as stored, with the bytes those sampled
 /// events occupy.
 #[derive(Debug, Clone)]
@@ -238,6 +248,30 @@ impl Groups {
         relay_url: String,
         force_public_groups: bool,
     ) -> Result<Self, Error> {
+        Self::load_groups_with_pins(database, relay_pubkey, relay_url, force_public_groups, None)
+            .await
+    }
+
+    pub async fn load_groups_with_pins(
+        database: Arc<RelayDatabase>,
+        relay_pubkey: PublicKey,
+        relay_url: String,
+        force_public_groups: bool,
+        pins: Option<LegacyGroupState>,
+    ) -> Result<Self, Error> {
+        let pinned = match pins {
+            Some(p)
+                if p.relay == relay_url && p.pubkey == relay_pubkey && p.events.len() <= 1024 =>
+            {
+                p.events
+            }
+            Some(_) => {
+                return Err(Error::notice(
+                    "Wrong relay identity or oversized legacy group state",
+                ))
+            }
+            None => BTreeSet::new(),
+        };
         // Get all scopes available in the database
         let scopes = match database.list_scopes().await {
             Ok(s) => s,
@@ -250,7 +284,8 @@ impl Groups {
 
         // Load groups from each scope
         for scope in &scopes {
-            match Self::load_groups_for_scope(database.clone(), scope, relay_pubkey).await {
+            match Self::load_groups_for_scope(database.clone(), scope, relay_pubkey, &pinned).await
+            {
                 Ok(scope_groups) => {
                     info!(
                         "Loaded {} groups from scope {:?}",
@@ -262,6 +297,9 @@ impl Groups {
                     }
                 }
                 Err(e) => {
+                    if !pinned.is_empty() && *scope == Scope::Default {
+                        return Err(e);
+                    }
                     error!("Failed to load groups for scope {:?}: {}", scope, e);
                     load_failures.push((scope.clone(), e.to_string()));
                 }
@@ -303,6 +341,7 @@ impl Groups {
         database: Arc<RelayDatabase>,
         scope: &Scope,
         relay_pubkey: PublicKey,
+        pinned: &BTreeSet<EventId>,
     ) -> Result<HashMap<String, Group>, Error> {
         info!("Loading groups from scope: {:?}", scope);
         let mut groups = HashMap::new();
@@ -314,8 +353,8 @@ impl Groups {
             .kinds(ADDRESSABLE_EVENT_KINDS)
             .since(Timestamp::from(0))];
 
-        let metadata_events = match database.query(metadata_filter, scope).await {
-            Ok(events) => events,
+        let mut metadata_events = match database.query(metadata_filter, scope).await {
+            Ok(events) => events.into_iter().collect::<Vec<_>>(),
             Err(e) => {
                 return Err(Error::notice(format!(
                     "Error querying metadata events for scope {scope:?}: {e}"
@@ -323,6 +362,51 @@ impl Groups {
             }
         };
 
+        if *scope == Scope::Default && !pinned.is_empty() {
+            let current: BTreeSet<_> = metadata_events
+                .iter()
+                .filter_map(|event| {
+                    Some((
+                        event.kind.as_u16(),
+                        Group::extract_group_id(event)?.to_owned(),
+                    ))
+                })
+                .collect();
+            let mut restored = BTreeSet::new();
+            // Only existing records can be used. Deleting a channel deletes its
+            // snapshots too; the manifest contains no event bodies to replay.
+            let legacy = database
+                .query(vec![Filter::new().ids(pinned.iter().copied())], scope)
+                .await
+                .map_err(|_| Error::notice("Cannot read legacy group state"))?;
+            for event in legacy {
+                let invalid = || Error::notice("Invalid or ambiguous legacy group snapshot");
+                let id = Group::extract_group_id(&event)
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(invalid)?;
+                if !pinned.contains(&event.id)
+                    || event.verify().is_err()
+                    || !matches!(event.kind.as_u16(), 39000..=39002)
+                    || event.tags.filter(TagKind::d()).count() != 1
+                    || event.tags.find(TagKind::h()).is_some()
+                    || event
+                        .tags
+                        .iter()
+                        .any(|t| matches!(t.as_slice()[0].as_str(), "editor" | "banned"))
+                {
+                    return Err(invalid());
+                }
+                let address = (event.kind.as_u16(), id.to_owned());
+                if current.contains(&address) {
+                    continue;
+                }
+                if !restored.insert(address) {
+                    return Err(invalid());
+                }
+                metadata_events.push(event);
+            }
+            info!("Loaded {} pinned legacy group snapshots", restored.len());
+        }
         info!(
             "Found {} metadata events in scope {:?}",
             metadata_events.len(),
@@ -365,8 +449,11 @@ impl Groups {
         }
         // A roles snapshot may sort before the group's first roster.
         for event in metadata_events.iter() {
-            if let Some(group) = Group::extract_group_id(event).and_then(|id| groups.get(id)) {
+            if let Some(group) = Group::extract_group_id(event).and_then(|id| groups.get_mut(id)) {
                 group.remember_state_time(event.kind, event.created_at);
+                if event.pubkey != relay_pubkey {
+                    group.legacy_snapshots.insert(event.kind, event.id);
+                }
             }
         }
 
@@ -2111,11 +2198,145 @@ mod tests {
         )
         .await;
         groups.db.save_event(&foreign, &scope).await.unwrap();
-        let reloaded = Groups::load_groups_for_scope(groups.db.clone(), &scope, relay.public_key())
-            .await
-            .unwrap();
+        let reloaded = Groups::load_groups_for_scope(
+            groups.db.clone(),
+            &scope,
+            relay.public_key(),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
         assert!(reloaded[&id].is_admin(&admin.public_key()));
         assert!(!reloaded[&id].is_member(&target));
+    }
+
+    #[tokio::test]
+    async fn pinned_state_is_exact_local_and_superseded_by_the_current_service() {
+        let (relay, old, target) = create_test_keys().await;
+        let groups = create_test_groups_with_db(&relay).await;
+        let scope = Scope::Default;
+        let metadata = create_test_event(
+            &old,
+            KIND_GROUP_METADATA_39000,
+            vec![
+                Tag::identifier(TEST_GROUP_ID),
+                Tag::custom(TagKind::custom("name"), ["Original"]),
+                Tag::custom(TagKind::custom("private"), Vec::<String>::new()),
+            ],
+        )
+        .await;
+        let roster = create_test_event(
+            &old,
+            KIND_GROUP_ADMINS_39001,
+            vec![
+                Tag::identifier(TEST_GROUP_ID),
+                Tag::custom(
+                    TagKind::p(),
+                    [target.public_key().to_hex(), "admin".to_string()],
+                ),
+            ],
+        )
+        .await;
+        for event in [&metadata, &roster] {
+            groups.db.save_event(event, &scope).await.unwrap();
+        }
+        let key = relay.public_key();
+        let pins = BTreeSet::from([metadata.id]);
+        let loaded = Groups::load_groups_for_scope(groups.db.clone(), &scope, key, &pins)
+            .await
+            .unwrap();
+        assert_eq!(loaded[TEST_GROUP_ID].metadata.name, "Original");
+        assert!(loaded[TEST_GROUP_ID].metadata.private);
+        assert!(loaded[TEST_GROUP_ID].is_current_legacy_snapshot(&metadata));
+        assert!(!loaded[TEST_GROUP_ID].is_current_legacy_snapshot(&roster));
+        let _ = loaded[TEST_GROUP_ID].generate_metadata_event(&key, &groups.relay_url);
+        assert!(!loaded[TEST_GROUP_ID].is_current_legacy_snapshot(&metadata));
+        assert!(!loaded[TEST_GROUP_ID].is_admin(&target.public_key()));
+        let both = BTreeSet::from([metadata.id, roster.id]);
+        let loaded = Groups::load_groups_for_scope(groups.db.clone(), &scope, key, &both)
+            .await
+            .unwrap();
+        assert!(loaded[TEST_GROUP_ID].is_admin(&target.public_key()));
+        let revoked = create_test_event(
+            &relay,
+            KIND_GROUP_ADMINS_39001,
+            vec![Tag::identifier(TEST_GROUP_ID)],
+        )
+        .await;
+        groups.db.save_event(&revoked, &scope).await.unwrap();
+        let loaded = Groups::load_groups_for_scope(groups.db.clone(), &scope, key, &both)
+            .await
+            .unwrap();
+        assert!(!loaded[TEST_GROUP_ID].is_admin(&target.public_key()));
+        let other = Scope::named("other").unwrap();
+        groups.db.save_event(&metadata, &other).await.unwrap();
+        let loaded = Groups::load_groups_for_scope(groups.db.clone(), &other, key, &both)
+            .await
+            .unwrap();
+        assert!(loaded.is_empty());
+        for (url, identity) in [
+            ("wss://elsewhere", key),
+            (groups.relay_url.as_str(), old.public_key()),
+        ] {
+            let config = LegacyGroupState {
+                relay: url.into(),
+                pubkey: identity,
+                events: both.clone(),
+            };
+            assert!(Groups::load_groups_with_pins(
+                groups.db.clone(),
+                key,
+                groups.relay_url.clone(),
+                false,
+                Some(config)
+            )
+            .await
+            .is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn pinned_snapshots_cannot_be_ambiguous_or_introduce_new_moderation_tags() {
+        let (relay, old, other) = create_test_keys().await;
+        let groups = create_test_groups_with_db(&relay).await;
+        let scope = Scope::Default;
+        let mut pins = BTreeSet::new();
+        for signer in [&old, &other] {
+            let event = create_test_event(
+                signer,
+                KIND_GROUP_METADATA_39000,
+                vec![Tag::identifier(TEST_GROUP_ID)],
+            )
+            .await;
+            groups.db.save_event(&event, &scope).await.unwrap();
+            pins.insert(event.id);
+        }
+        assert!(Groups::load_groups_for_scope(
+            groups.db.clone(),
+            &scope,
+            relay.public_key(),
+            &pins
+        )
+        .await
+        .is_err());
+        let bad = create_test_event(
+            &old,
+            KIND_GROUP_MEMBERS_39002,
+            vec![
+                Tag::identifier(TEST_GROUP_ID),
+                Tag::custom(TagKind::custom("editor"), [other.public_key().to_hex()]),
+            ],
+        )
+        .await;
+        groups.db.save_event(&bad, &scope).await.unwrap();
+        assert!(Groups::load_groups_for_scope(
+            groups.db.clone(),
+            &scope,
+            relay.public_key(),
+            &BTreeSet::from([bad.id])
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]

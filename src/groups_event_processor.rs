@@ -560,9 +560,6 @@ impl EventProcessor for GroupsRelayProcessor {
         if event.kind.as_u16() == KIND_RELAY_CLAIM {
             return Ok(false);
         }
-        if ADDRESSABLE_EVENT_KINDS.contains(&event.kind) && event.pubkey != self.relay_pubkey {
-            return Ok(false);
-        }
         if event.kind.as_u16() == KIND_VOICE_SIGNAL_25050 {
             let mut recipients = event.tags.public_keys().peekable();
             // Untargeted signalling keeps the default behaviour; only an
@@ -578,7 +575,18 @@ impl EventProcessor for GroupsRelayProcessor {
         }
 
         // Check if this is a group event
-        if let Some(group_ref) = self.groups.find_group_from_event(event, &context.subdomain) {
+        let group = self.groups.find_group_from_event(event, &context.subdomain);
+        // The reviewed record remains discoverable under normal group access
+        // rules only until its first current-key replacement. No legacy writes.
+        if ADDRESSABLE_EVENT_KINDS.contains(&event.kind)
+            && event.pubkey != self.relay_pubkey
+            && !group
+                .as_ref()
+                .is_some_and(|g| g.is_current_legacy_snapshot(event))
+        {
+            return Ok(false);
+        }
+        if let Some(group_ref) = group {
             // Relay admins read every group: `verify_filters` already lets their
             // REQ for a private group through, and without this the REQ was
             // accepted and then delivered nothing, so a private group looked
@@ -978,6 +986,68 @@ mod tests {
 
     fn empty_state() -> Arc<RwLock<()>> {
         Arc::new(RwLock::new(()))
+    }
+
+    #[tokio::test]
+    async fn discovery_checks_the_active_pin_and_applies_channel_visibility() {
+        let (_tmp, db, relay) = setup_test().await;
+        let (old, other, viewer) = create_test_keys().await;
+        let open = create_test_event(
+            &old,
+            39000,
+            vec![
+                Tag::identifier("open"),
+                Tag::custom(TagKind::custom("public"), Vec::<String>::new()),
+            ],
+        )
+        .await;
+        let hidden = create_test_event(
+            &old,
+            39000,
+            vec![
+                Tag::identifier("secret"),
+                Tag::custom(TagKind::custom("private"), Vec::<String>::new()),
+            ],
+        )
+        .await;
+        let untrusted = create_test_event(&other, 39000, open.tags.iter().cloned().collect()).await;
+        for record in [&open, &hidden, &untrusted] {
+            db.save_event(record, &Scope::Default).await.unwrap();
+        }
+        let key = relay.public_key();
+        let pins = crate::groups::LegacyGroupState {
+            relay: "wss://test.relay.com".into(),
+            pubkey: key,
+            events: [open.id, hidden.id].into_iter().collect(),
+        };
+        let groups = Arc::new(
+            Groups::load_groups_with_pins(db, key, pins.relay.clone(), false, Some(pins))
+                .await
+                .unwrap(),
+        );
+        let processor = GroupsRelayProcessor::new(
+            groups.clone(),
+            key,
+            Whitelist::new(vec![], None, crate::blacklist::Blacklist::new(None)),
+        );
+        let context = EventContext {
+            authed_pubkey: Some(viewer.public_key()),
+            subdomain: Arc::new(Scope::Default),
+            relay_pubkey: key,
+        };
+        let visible = |ev: &Event| {
+            processor
+                .can_see_event(ev, empty_state(), &context)
+                .unwrap()
+        };
+        assert!(visible(&open));
+        assert!(!visible(&hidden));
+        assert!(!visible(&untrusted));
+        let _ = groups
+            .get_group(&Scope::Default, "open")
+            .unwrap()
+            .generate_metadata_event(&key, "wss://test.relay.com");
+        assert!(!visible(&open));
     }
 
     #[tokio::test]

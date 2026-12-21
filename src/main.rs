@@ -170,6 +170,12 @@ async fn async_main() -> Result<()> {
         .unwrap_or_else(|_| panic!("Invalid relay_url scheme: {}", settings.relay_url));
 
     let relay_keys = relay_settings.relay_keys()?;
+    let legacy_path = std::path::Path::new(&args.config_dir).join("legacy-group-state.json");
+    let legacy = match std::fs::read(legacy_path) {
+        Ok(data) => Some(serde_json::from_slice(&data).context("Invalid legacy group state")?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).context("Cannot read legacy group state"),
+    };
     let _cancellation_token = CancellationToken::new();
 
     // Reclaim free-list slack if the admin console staged a compaction. This has
@@ -182,11 +188,12 @@ async fn async_main() -> Result<()> {
     let database = RelayDatabase::new(settings.db_path.clone()).await?;
     let database = Arc::new(database);
     let groups = Arc::new(
-        Groups::load_groups(
+        Groups::load_groups_with_pins(
             Arc::clone(&database),
             relay_keys.public_key(),
             settings.relay_url.clone(),
             settings.force_public_groups,
+            legacy,
         )
         .await?,
     );

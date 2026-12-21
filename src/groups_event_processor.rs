@@ -1021,7 +1021,7 @@ mod tests {
             events: [open.id, hidden.id].into_iter().collect(),
         };
         let groups = Arc::new(
-            Groups::load_groups_with_pins(db, key, pins.relay.clone(), false, Some(pins))
+            Groups::load_groups_with_pins(db.clone(), key, pins.relay.clone(), false, Some(pins))
                 .await
                 .unwrap(),
         );
@@ -1043,11 +1043,25 @@ mod tests {
         assert!(visible(&open));
         assert!(!visible(&hidden));
         assert!(!visible(&untrusted));
+        let index = ObeliskIndex::new(db, groups.clone(), Default::default(), relay)
+            .await
+            .unwrap();
+        let viewer = crate::obelisk_index::ObeliskReadContext {
+            pubkey: viewer.public_key(),
+            relay_pubkey: key,
+            admin_pubkeys: vec![],
+        };
+        let bootstrap = || index.bootstrap("wss://test.relay.com", &viewer, None);
+        index.apply_saved_event(&Scope::Default, &untrusted);
+        let initial = bootstrap();
+        assert_eq!(initial.scopes[0].groups.len(), 1);
+        assert_eq!(initial.scopes[0].groups[0].events, vec![open.clone()]);
         let _ = groups
             .get_group(&Scope::Default, "open")
             .unwrap()
             .generate_metadata_event(&key, "wss://test.relay.com");
         assert!(!visible(&open));
+        assert!(bootstrap().scopes.is_empty());
     }
 
     #[tokio::test]

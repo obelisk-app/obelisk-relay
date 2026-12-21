@@ -138,7 +138,6 @@ impl ObeliskIndex {
         group_id: &str,
     ) -> Result<IndexedGroup, Error> {
         let state_filter = Filter::new()
-            .author(self.relay_keys.public_key())
             .kinds(state_kinds())
             .custom_tag(
                 SingleLetterTag::lowercase(Alphabet::D),
@@ -167,7 +166,9 @@ impl ObeliskIndex {
 
         let mut entry = IndexedGroup::default();
         for event in state_events {
-            entry.apply_state_event(event);
+            if self.accepts_snapshot(scope, group_id, &event) {
+                entry.apply_state_event(event);
+            }
         }
         for event in recent_events {
             entry.apply_recent_event(event, self.settings.recent_per_group);
@@ -211,6 +212,11 @@ impl ObeliskIndex {
         };
 
         if !is_state_kind(event.kind) && !is_indexed_content_kind(event.kind) {
+            return;
+        }
+        // Live snapshots always use the current key. Pin exceptions apply only
+        // when rebuilding from reviewed records already stored in LMDB.
+        if is_state_kind(event.kind) && event.pubkey != self.relay_keys.public_key() {
             return;
         }
 
@@ -425,6 +431,14 @@ impl ObeliskIndex {
         context.is_relay_admin() || group.is_member(&context.pubkey)
     }
 
+    fn accepts_snapshot(&self, scope: &Scope, group_id: &str, event: &Event) -> bool {
+        event.pubkey == self.relay_keys.public_key()
+            || self
+                .groups
+                .get_group(scope, group_id)
+                .is_some_and(|group| group.is_current_legacy_snapshot(event))
+    }
+
     fn can_see_event(
         &self,
         scope: &Scope,
@@ -432,6 +446,9 @@ impl ObeliskIndex {
         context: &ObeliskReadContext,
         event: &Event,
     ) -> bool {
+        if is_state_kind(event.kind) && !self.accepts_snapshot(scope, group_id, event) {
+            return false;
+        }
         if context.is_relay_admin() {
             return true;
         }

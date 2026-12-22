@@ -1,6 +1,6 @@
 import { FunctionComponent } from "preact"
 import { LoginWidget, type LoginMethodId } from "@nostr-wot/ui"
-import type { NostrSigner } from "@nostr-wot/signers"
+import type { NostrSigner } from "nostr-wot-sdk/signers"
 import { NIP46_RELAYS } from "../constants"
 
 export interface AuthLogin {
@@ -23,9 +23,11 @@ export const AuthPrompt: FunctionComponent<AuthPromptProps> = ({ onSubmit }) => 
         <LoginWidget
           title="Sign in to Obelisk Relay"
           subtitle="Connect with a Nostr signer to enter the groups relay."
-          methods={["nip07", "nip46", "import"]}
-          flatLayout
-          showRememberToggle
+          methods={["nip07", "nip46"]}
+          layout="create-first"
+          hideUnavailableNip07
+          showRememberToggle={false}
+          nip46Perms="sign_event:22242"
           nip46Mode="qr"
           nip46Relays={[...NIP46_RELAYS]}
           nip46Metadata={{

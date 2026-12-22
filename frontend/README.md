@@ -6,16 +6,18 @@ This is the frontend for the Nostr Groups application, built with Preact and Typ
 
 ### Prerequisites
 
-- Node.js (v16 or later)
-- pnpm (v7 or later)
+- Node.js 22
+- pnpm 9.15.9 (the version in `packageManager` and both Dockerfiles)
 
 ### Setup
 
 1. Install dependencies:
 
 ```bash
-pnpm install
+pnpm install --frozen-lockfile
 ```
+
+The local `vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz` comes from the [Obelisk SDK fork](https://github.com/Fabricio333/nostr-wot-sdk/tree/ui-v2.0.1-obelisk.9/packages/ui). Keep it with `pnpm-lock.yaml` and `nostr-wot-sdk@3.0.1` in the build context.
 
 2. Configure environment variables (optional):
 
@@ -58,10 +60,9 @@ If you're running the backend on a different host or port, you'll need to update
 
 ## Authentication
 
-The application supports two methods of authentication:
+For `/admin`, choose a Nostr browser extension (NIP-07) or a remote signer (NIP-46). Check the host and approve the fresh relay challenge. The dialog requests only `sign_event:22242`. The client checks the selected identity, challenge, relay URL and signature before submitting. The server enforces access. A valid tab token can reopen the console; sign out clears it. The pairing stays in memory.
 
-1. **Nostr Extension**: If you have a Nostr browser extension installed (like Alby or nos2x), you can use it to authenticate.
-2. **Private Key**: You can enter your Nostr private key directly. The key should be a valid 64-character hex string or an nsec value.
+First-time setup keeps the chosen owner signer through the access review. **Launch** requests the signature. Switching owners discards that signer and the previous access choices. A retained owner must match the server's setup identity. A login to the group client is separate from the operator session.
 
 ## Troubleshooting
 
@@ -78,6 +79,6 @@ If you're having trouble connecting to the backend:
 
 If you're having trouble authenticating:
 
-1. Make sure you're using a valid private key (64-character hex string or nsec value)
-2. Check the browser console for any error messages
-3. Ensure the backend server is properly configured to accept WebSocket connections
+1. Check the selected signer account and the relay host.
+2. If pairing expires, regenerate the QR code and approve the new request in the signer app.
+3. Confirm the server has granted that public key operator access. Keep pairing links and tokens private.

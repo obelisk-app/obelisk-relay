@@ -6,7 +6,7 @@ import NDK, {
   NDKUser,
   type NDKSigner,
 } from "@nostr-dev-kit/ndk";
-import { type NostrSigner } from "@nostr-wot/signers";
+import { type NostrSigner } from "nostr-wot-sdk/signers";
 import { nostrSignerAsNdkSigner } from "./ndkSignerAdapter";
 import { nip19 } from "nostr-tools";
 import localforage from "localforage";
@@ -1517,45 +1517,38 @@ export class NostrClient {
   }
 
   private async fetchIsRelayAdmin(): Promise<boolean> {
-    try {
-      const user = await this.ndkInstance.signer?.user();
-      if (!user?.pubkey) return false;
+    const user = await this.ndkInstance.signer?.user();
+    if (!user?.pubkey) return false;
 
-      const httpUrl = this.config.relayUrl
-        .replace(/^wss?:\/\//, (match) =>
-          match === "ws://" ? "http://" : "https://"
-        )
-        .replace(/\/$/, "");
+    const httpUrl = this.config.relayUrl
+      .replace(/^wss?:\/\//, (match) =>
+        match === "ws://" ? "http://" : "https://"
+      )
+      .replace(/\/$/, "");
 
-      const response = await fetch(httpUrl, {
-        method: "GET",
-        mode: "cors",
-        credentials: "omit",
-        cache: "no-cache",
-        headers: {
-          Accept: "application/nostr+json",
-          "Cache-Control": "no-cache",
-          Pragma: "no-cache",
-        },
-      });
+    // Propagate lookup failures so the caller invalidates its memo.
+    const response = await fetch(httpUrl, {
+      method: "GET",
+      mode: "cors",
+      credentials: "omit",
+      cache: "no-cache",
+      headers: {
+        Accept: "application/nostr+json",
+        "Cache-Control": "no-cache",
+        Pragma: "no-cache",
+      },
+    });
 
-      const contentType = response.headers.get("content-type");
-      if (
-        response.ok &&
-        (contentType?.includes("application/json") ||
-          contentType?.includes("application/nostr+json"))
-      ) {
-        const relayInfo = await response.json();
-        return relayInfo.pubkey === user.pubkey;
-      }
-
-      return false;
-    } catch (error) {
-      // Rethrow so the memo above drops itself: a relay that was briefly
-      // unreachable must not be remembered as "you are not an admin" for the
-      // rest of the session. The public wrapper still resolves to false.
-      throw error;
+    const contentType = response.headers.get("content-type");
+    if (
+      response.ok &&
+      (contentType?.includes("application/json") ||
+        contentType?.includes("application/nostr+json"))
+    ) {
+      const relayInfo = await response.json();
+      return relayInfo.pubkey === user.pubkey;
     }
+    return false;
   }
 }
 

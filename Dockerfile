@@ -142,6 +142,7 @@ RUN apt-get update && apt-get install -y \
 
 COPY frontend/package*.json ./
 COPY frontend/pnpm-lock.yaml ./
+COPY frontend/vendor/ ./vendor/
 
 RUN npm install -g pnpm@9.15.9 && pnpm install --frozen-lockfile
 

@@ -1,20 +1,10 @@
-import { useEffect, useRef, useState } from 'preact/hooks'
-import {
-  LoginWidget,
-  useLogout,
-  useSigner,
-} from '@nostr-wot/ui'
-import type { NostrSigner } from '@nostr-wot/signers'
+import { useLayoutEffect, useRef, useState } from 'preact/hooks'
+import { LoginWidget, NostrSessionProvider } from '@nostr-wot/ui'
+import type { NostrSigner } from 'nostr-wot-sdk/signers'
 import { NIP46_RELAYS } from '../../constants'
 import { adminApi, type SetupStatus } from '../../services/AdminApiClient'
-import { Nip46SignerDeepLink } from './Nip46SignerDeepLink'
 import { LOGIN_METHOD_ICONS } from './loginIcons'
-import {
-  clearStoredSigners,
-  restoreNip46SignerWithoutConnectReplay,
-  signAdminAuthEvent,
-  withTimeout,
-} from './adminSigner'
+import { signAdminAuthEvent } from './adminSigner'
 
 interface AdminSetupWizardProps {
   status: SetupStatus
@@ -34,16 +24,14 @@ const accessPolicyTitle = (policy: AccessPolicy) => (
 )
 
 export const AdminSetupWizard = ({ status, onCompleted }: AdminSetupWizardProps) => {
-  const signer = useSigner() as NostrSigner | null
-  const logout = useLogout()
   const [step, setStep] = useState<Step>('owner')
   const [ownerPubkey, setOwnerPubkey] = useState<string | null>(null)
   const [accessPolicy, setAccessPolicy] = useState<AccessPolicy>('owner_only')
   const [addOwnerReference, setAddOwnerReference] = useState(true)
-  const [loadingSigner, setLoadingSigner] = useState(false)
   const [launching, setLaunching] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const fallbackSigner = useRef<NostrSigner | null>(null)
+  const ownerRef = useRef<NostrSigner | null>(null)
+  const [lifetime, setLifetime] = useState(() => new AbortController())
   const setupOwnerPubkey = normalizePubkey(status.setup_owner_pubkey)
   const setupOwnerLabel = status.setup_owner_npub ?? status.setup_owner_pubkey
 
@@ -64,80 +52,33 @@ export const AdminSetupWizard = ({ status, onCompleted }: AdminSetupWizardProps)
     setStep('access')
   }
 
-  useEffect(() => {
-    if (!signer) {
-      return
-    }
+  useLayoutEffect(() => () => {
+    lifetime.abort()
+    const previous = ownerRef.current
+    ownerRef.current = null
+    void Promise.resolve(previous?.close?.()).catch(() => undefined)
+  }, [lifetime])
 
-    let cancelled = false
-    setLoadingSigner(true)
-    setError(null)
-
-    void withTimeout(
-      signer.getPublicKey(),
-      'Signer did not respond. Use another signer or reconnect your Nostr app.',
-    )
-      .then(pubkey => {
-        if (cancelled) return
-        acceptOwnerPubkey(pubkey)
-      })
-      .catch(e => {
-        if (cancelled) return
-        setOwnerPubkey(null)
-        setError(e instanceof Error ? e.message : 'Signer is unavailable')
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingSigner(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [signer])
-
-  useEffect(() => {
-    if (signer || fallbackSigner.current) return
-
-    let cancelled = false
-    setLoadingSigner(true)
-    void restoreNip46SignerWithoutConnectReplay()
-      .then(async restored => {
-        if (cancelled || !restored) return
-        fallbackSigner.current = restored
-        const pubkey = await withTimeout(
-          restored.getPublicKey(),
-          'Signer did not respond. Use another signer or reconnect your Nostr app.',
-        )
-        if (cancelled) return
-        acceptOwnerPubkey(pubkey)
-      })
-      .catch(() => undefined)
-      .finally(() => {
-        if (!cancelled) setLoadingSigner(false)
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [signer])
-
-  const handleWidgetLogin = async ({ signer: sdkSigner, pubkey }: { signer: NostrSigner; pubkey: string }) => {
-    fallbackSigner.current = sdkSigner
+  const { signal } = lifetime
+  const handleWidgetLogin = async ({ signer, pubkey }: { signer: NostrSigner; pubkey: string }) => {
+    if (signal.aborted || ownerRef.current) return signer.close?.()
+    ownerRef.current = signer
     acceptOwnerPubkey(pubkey)
   }
 
-  const switchIdentity = async () => {
+  const switchIdentity = () => {
+    lifetime.abort()
+    setLifetime(new AbortController())
     setOwnerPubkey(null)
     setError(null)
     setStep('owner')
-    await clearStoredSigners(fallbackSigner.current ?? signer)
-    fallbackSigner.current = null
-    void logout()
+    setAccessPolicy('owner_only')
+    setAddOwnerReference(true)
   }
 
   const launchRelay = async () => {
-    const activeSigner = signer ?? fallbackSigner.current
-    if (!activeSigner || !ownerPubkey) return
+    const activeSigner = ownerRef.current
+    if (!activeSigner || !ownerPubkey || launching || signal.aborted) return
     if (!ownerMatchesSetup(ownerPubkey)) {
       setError(
         `Setup is locked to ${setupOwnerLabel ? shortKey(setupOwnerLabel) : 'the retained owner'}. Use that owner signer to continue.`,
@@ -150,22 +91,18 @@ export const AdminSetupWizard = ({ status, onCompleted }: AdminSetupWizardProps)
     setError(null)
 
     try {
-      const { challenge } = await adminApi.getChallenge()
-      const signedEvent = await withTimeout(
-        signAdminAuthEvent(activeSigner, challenge),
-        'Signer did not respond. Confirm the request or reconnect your signer.',
-      )
-
+      const signedEvent = await signAdminAuthEvent(activeSigner, ownerPubkey, signal)
+      signal.throwIfAborted()
       await adminApi.bootstrapSetup({
         signed_event: signedEvent,
         access_policy: accessPolicy,
         add_owner_reference: addOwnerReference,
-      })
-      onCompleted()
+      }, signal)
+      if (!signal.aborted) onCompleted()
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Setup failed')
+      if (!signal.aborted) setError(e instanceof Error ? e.message : 'Setup failed')
     } finally {
-      setLaunching(false)
+      if (!signal.aborted) setLaunching(false)
     }
   }
 
@@ -186,7 +123,6 @@ export const AdminSetupWizard = ({ status, onCompleted }: AdminSetupWizardProps)
   // screen a new operator sees first.
   return (
     <div class="admin-shell min-h-screen lc-grid-bg flex items-center justify-center px-4 py-8" style={{ backgroundColor: 'var(--color-bg-primary)' }}>
-      <Nip46SignerDeepLink />
       <div class="w-full max-w-5xl overflow-hidden" style={{ background: '#121212', border: '1px solid var(--color-border)', borderRadius: '8px', boxShadow: '0 24px 80px rgba(0,0,0,0.45)' }}>
         <div class="grid md:grid-cols-[280px_1fr]">
           <aside class="p-5 md:p-6" style={{ background: 'rgba(255,255,255,0.025)', borderRight: '1px solid var(--color-border)' }}>
@@ -201,7 +137,7 @@ export const AdminSetupWizard = ({ status, onCompleted }: AdminSetupWizardProps)
                   <button
                     key={item.id}
                     onClick={() => available && setStep(item.id)}
-                    disabled={!available}
+                    disabled={!available || launching}
                     class="w-full text-left p-3 transition-colors"
                     style={{
                       borderRadius: '8px',
@@ -291,20 +227,19 @@ export const AdminSetupWizard = ({ status, onCompleted }: AdminSetupWizardProps)
                   </div>
                 ) : (
                   <div class="max-w-xl">
-                    {loadingSigner && (
-                      <div class="mb-4 flex items-center gap-3 text-sm" style={{ color: 'var(--color-text-secondary)' }}>
-                        <span class="lc-spinner" />
-                        Loading signer...
-                      </div>
-                    )}
                     <div class="obelisk-login">
+                    <NostrSessionProvider theme="la-crypta" autoRestore={false}
+                      signerStorage={{ getItem: () => null, setItem: () => {}, removeItem: () => {} }}>
                     <LoginWidget
                       title={setupOwnerPubkey ? 'Connect retained owner' : 'Connect relay owner'}
                       subtitle={setupOwnerPubkey ? 'This reset can only be completed by the retained owner.' : 'This identity becomes the first admin.'}
-                      methods={['nip07', 'nip46', 'import']}
+                      methods={['nip07', 'nip46']}
                       methodIcons={LOGIN_METHOD_ICONS}
-                      flatLayout
-                      showRememberToggle
+                      layout="create-first"
+                      hideUnavailableNip07
+                      showRememberToggle={false}
+                      noExtensionCta={false}
+                      nip46Perms="sign_event:22242"
                       nip46Mode="qr"
                       nip46Relays={[...NIP46_RELAYS]}
                       nip46Metadata={{
@@ -314,6 +249,7 @@ export const AdminSetupWizard = ({ status, onCompleted }: AdminSetupWizardProps)
                       }}
                       onLogin={handleWidgetLogin}
                     />
+                    </NostrSessionProvider>
                     </div>
                   </div>
                 )}

@@ -57,7 +57,8 @@ const Root = () => {
     // Outermost boundary: whatever throws, the user gets a message and a retry
     // instead of a blank page.
     <ErrorBoundary label="The app hit an unexpected error.">
-      <NostrSessionProvider theme="la-crypta" autoRestore>
+      <NostrSessionProvider theme="la-crypta" autoRestore={false}
+        signerStorage={{ getItem: () => null, setItem: () => {}, removeItem: () => {} }}>
         <Router>
           <LandingPage path="/" />
           <DocsPage path="/docs" />

@@ -1,4 +1,4 @@
-import type { NostrSigner } from "@nostr-wot/signers";
+import type { NostrSigner } from "nostr-wot-sdk/signers";
 
 /**
  * Adapts a `@nostr-wot/signers` NostrSigner to the shape NDK expects.

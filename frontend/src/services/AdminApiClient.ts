@@ -1,3 +1,5 @@
+import type { Event as NostrEvent } from 'nostr-tools'
+
 export class AdminApiClient {
   private baseUrl: string
 
@@ -33,8 +35,9 @@ export class AdminApiClient {
 
     const res = await fetch(`${this.baseUrl}${path}`, { ...options, headers })
 
+    options.signal?.throwIfAborted()
     if (res.status === 401) {
-      this.clearToken()
+      if (this.getToken() === token) this.clearToken()
       throw new Error('Session expired')
     }
 
@@ -47,8 +50,8 @@ export class AdminApiClient {
     return res.json()
   }
 
-  async getChallenge(): Promise<{ challenge: string }> {
-    return this.request('/api/admin/challenge')
+  async getChallenge(signal?: AbortSignal): Promise<{ challenge: string }> {
+    return this.request('/api/admin/challenge', { signal })
   }
 
   async getSetupStatus(): Promise<SetupStatus> {
@@ -56,23 +59,27 @@ export class AdminApiClient {
   }
 
   async bootstrapSetup(options: {
-    signed_event: any
+    signed_event: NostrEvent
     access_policy: 'owner_only' | 'open'
     add_owner_reference: boolean
-  }): Promise<SetupResult> {
+  }, signal?: AbortSignal): Promise<SetupResult> {
     const result = await this.request<SetupResult>('/api/admin/setup', {
       method: 'POST',
+      signal,
       body: JSON.stringify(options),
     })
+    signal?.throwIfAborted()
     this.setToken(result.token)
     return result
   }
 
-  async authenticate(signedEvent: any): Promise<{ token: string }> {
+  async authenticate(signedEvent: NostrEvent, signal?: AbortSignal): Promise<{ token: string }> {
     const result = await this.request<{ token: string }>('/api/admin/auth', {
       method: 'POST',
+      signal,
       body: JSON.stringify({ signed_event: signedEvent }),
     })
+    signal?.throwIfAborted()
     this.setToken(result.token)
     return result
   }

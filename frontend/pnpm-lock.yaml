@@ -17,12 +17,9 @@ importers:
       '@nostr-dev-kit/ndk-wallet':
         specifier: ^0.6.2
         version: 0.6.3(@cashu/cashu-ts@2.9.0)(@cashu/crypto@0.3.4)(nostr-tools@2.23.3(typescript@5.8.3))
-      '@nostr-wot/signers':
-        specifier: ^1.2.0
-        version: 1.2.0(nostr-tools@2.23.3(typescript@5.8.3))
       '@nostr-wot/ui':
-        specifier: ^0.7.1
-        version: 0.7.1(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6)
+        specifier: file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz
+        version: file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6)
       '@preact/preset-vite':
         specifier: ^2.8.1
         version: 2.10.1(@babel/core@7.27.1)(preact@10.26.7)(vite@6.3.5(@types/node@22.15.21)(jiti@1.21.7)(yaml@2.8.0))
@@ -30,8 +27,11 @@ importers:
         specifier: ^1.10.0
         version: 1.10.0
       nostr-tools:
-        specifier: ^2.15.0
+        specifier: 2.23.3
         version: 2.23.3(typescript@5.8.3)
+      nostr-wot-sdk:
+        specifier: 3.0.1
+        version: 3.0.1(@nostr-wot/ui@file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6))(nostr-tools@2.23.3(typescript@5.8.3))(react@19.2.6)
       preact:
         specifier: ^10.19.3
         version: 10.26.7
@@ -507,31 +507,31 @@ packages:
     peerDependencies:
       nostr-tools: ^2.17.0
 
-  '@nostr-wot/data@0.5.1':
-    resolution: {integrity: sha512-G/sPHhi6H+qTAqonxGiET5KMOMYgNTJuRNRY3QPoJGMn8J7sQ5pmGiAfuruTlvCDMInO8+mZl1dqEIsqxwTy1w==}
-    peerDependencies:
-      nostr-tools: '>=2.0.0'
-      react: '>=16.8.0'
-    peerDependenciesMeta:
-      react:
-        optional: true
-
-  '@nostr-wot/pq@0.2.2':
-    resolution: {integrity: sha512-+dLyu7xgV75iR7LnUFEQKAGalEk+TI5MiTKS9cP40nE1gxY8Wp5hUCTxiiTIYfhZ4tzKH4nLTxykTqX+Hy61iw==}
+  '@nostr-wot/pq@1.0.0':
+    resolution: {integrity: sha512-x+vXf5g+YxCyojnRgS51kYTAJtQ622P52mFURz8D1UFjJe0mi9L0M0KNjWjMDSPLaDEJ8p89tpprCiECE6ztbw==}
     peerDependencies:
       nostr-tools: '>=2.0.0'
 
-  '@nostr-wot/signers@1.2.0':
-    resolution: {integrity: sha512-HLMq/RbX9ml79RDTjtkKifn1DhsjVmET3x1H1Xl2FZvwGYhxg2pbskz6IWLXHzxdZoSsChzl5AwiK92O5YGPHg==}
-    peerDependencies:
-      nostr-tools: '>=2.0.0'
-
-  '@nostr-wot/ui@0.7.1':
-    resolution: {integrity: sha512-JtAt44UAW6x8fztraBfcKddgDYI7qc2i1ooQBDsJVGCierZLCRW71NCjoz1FiTSekuCxlcZQwEksQ10GyOPSOA==}
+  '@nostr-wot/ui@file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz':
+    resolution: {integrity: sha512-tRtBlvd8gL2zlrVO3ibCH75WCCXttQDrOqt/Kp3+gYcErZ3xA9UkQi+rYOcHLE11dBWKV8lN6lmCF/QRv5LRjw==, tarball: file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz}
+    version: 2.0.1-obelisk.9
     peerDependencies:
       nostr-tools: '>=2.0.0'
       react: '>=18'
       react-dom: '>=18'
+
+  '@nostr-wot/wot@3.0.1':
+    resolution: {integrity: sha512-6bAuoygcJI/3adukzovJpMzAz4DS0xEI/0VpgQIMj9bknHLfWpnScY0lm+kxXSp6hAHzevjoOJRMCAm4ywvDtg==}
+    version: 3.0.1
+    peerDependencies:
+      nostr-tools: '>=2.0.0'
+      nostr-wot-sdk: ^3.0.1-next.0
+      react: '>=16.8.0'
+    peerDependenciesMeta:
+      nostr-wot-sdk:
+        optional: true
+      react:
+        optional: true
 
   '@open-draft/deferred-promise@2.2.0':
     resolution: {integrity: sha512-CecwLWx3rhxVQF6V4bAgPS5t+So2sTbPgAzafKkVizyi7tlwpcFpdFqq+wqF2OwNBmqFuu6tOyouTuxgpMfzmA==}
@@ -601,67 +601,56 @@ packages:
     resolution: {integrity: sha512-wC53ZNDgt0pqx5xCAgNunkTzFE8GTgdZ9EwYGVcg+jEjJdZGtq9xPjDnFgfFozQI/Xm1mh+D9YlYtl+ueswNEg==}
     cpu: [arm]
     os: [linux]
-    libc: [glibc]
 
   '@rollup/rollup-linux-arm-musleabihf@4.41.1':
     resolution: {integrity: sha512-jwKCca1gbZkZLhLRtsrka5N8sFAaxrGz/7wRJ8Wwvq3jug7toO21vWlViihG85ei7uJTpzbXZRcORotE+xyrLA==}
     cpu: [arm]
     os: [linux]
-    libc: [musl]
 
   '@rollup/rollup-linux-arm64-gnu@4.41.1':
     resolution: {integrity: sha512-g0UBcNknsmmNQ8V2d/zD2P7WWfJKU0F1nu0k5pW4rvdb+BIqMm8ToluW/eeRmxCared5dD76lS04uL4UaNgpNA==}
     cpu: [arm64]
     os: [linux]
-    libc: [glibc]
 
   '@rollup/rollup-linux-arm64-musl@4.41.1':
     resolution: {integrity: sha512-XZpeGB5TKEZWzIrj7sXr+BEaSgo/ma/kCgrZgL0oo5qdB1JlTzIYQKel/RmhT6vMAvOdM2teYlAaOGJpJ9lahg==}
     cpu: [arm64]
     os: [linux]
-    libc: [musl]
 
   '@rollup/rollup-linux-loongarch64-gnu@4.41.1':
     resolution: {integrity: sha512-bkCfDJ4qzWfFRCNt5RVV4DOw6KEgFTUZi2r2RuYhGWC8WhCA8lCAJhDeAmrM/fdiAH54m0mA0Vk2FGRPyzI+tw==}
     cpu: [loong64]
     os: [linux]
-    libc: [glibc]
 
   '@rollup/rollup-linux-powerpc64le-gnu@4.41.1':
     resolution: {integrity: sha512-3mr3Xm+gvMX+/8EKogIZSIEF0WUu0HL9di+YWlJpO8CQBnoLAEL/roTCxuLncEdgcfJcvA4UMOf+2dnjl4Ut1A==}
     cpu: [ppc64]
     os: [linux]
-    libc: [glibc]
 
   '@rollup/rollup-linux-riscv64-gnu@4.41.1':
     resolution: {integrity: sha512-3rwCIh6MQ1LGrvKJitQjZFuQnT2wxfU+ivhNBzmxXTXPllewOF7JR1s2vMX/tWtUYFgphygxjqMl76q4aMotGw==}
     cpu: [riscv64]
     os: [linux]
-    libc: [glibc]
 
   '@rollup/rollup-linux-riscv64-musl@4.41.1':
     resolution: {integrity: sha512-LdIUOb3gvfmpkgFZuccNa2uYiqtgZAz3PTzjuM5bH3nvuy9ty6RGc/Q0+HDFrHrizJGVpjnTZ1yS5TNNjFlklw==}
     cpu: [riscv64]
     os: [linux]
-    libc: [musl]
 
   '@rollup/rollup-linux-s390x-gnu@4.41.1':
     resolution: {integrity: sha512-oIE6M8WC9ma6xYqjvPhzZYk6NbobIURvP/lEbh7FWplcMO6gn7MM2yHKA1eC/GvYwzNKK/1LYgqzdkZ8YFxR8g==}
     cpu: [s390x]
     os: [linux]
-    libc: [glibc]
 
   '@rollup/rollup-linux-x64-gnu@4.41.1':
     resolution: {integrity: sha512-cWBOvayNvA+SyeQMp79BHPK8ws6sHSsYnK5zDcsC3Hsxr1dgTABKjMnMslPq1DvZIp6uO7kIWhiGwaTdR4Og9A==}
     cpu: [x64]
     os: [linux]
-    libc: [glibc]
 
   '@rollup/rollup-linux-x64-musl@4.41.1':
     resolution: {integrity: sha512-y5CbN44M+pUCdGDlZFzGGBSKCA4A/J2ZH4edTYSSxFg7ce1Xt3GtydbVKWLlzL+INfFIZAEg1ZV6hh9+QQf9YQ==}
     cpu: [x64]
     os: [linux]
-    libc: [musl]
 
   '@rollup/rollup-win32-arm64-msvc@4.41.1':
     resolution: {integrity: sha512-lZkCxIrjlJlMt1dLO/FbpZbzt6J/A8p4DnqzSa4PWqPEUUUnzXLeki/iyPLfV0BmHItlYgHUqJe+3KiyydmiNQ==}
@@ -1728,6 +1717,28 @@ packages:
   nostr-wasm@0.1.0:
     resolution: {integrity: sha512-78BTryCLcLYv96ONU8Ws3Q1JzjlAt+43pWQhIl86xZmWeegYCNLPml7yQ+gG3vR6V5h4XGj+TxO+SS5dsThQIA==}
 
+  nostr-wot-sdk@3.0.1:
+    resolution: {integrity: sha512-RvZXh2DvMC5CoikauN/A1z1+71e59Zkf3UC7t044RdXNCLGlwLTWtTRCtpVs7NkBu/wzaHVhQayZnsvgWuEOog==}
+    version: 3.0.1
+    peerDependencies:
+      '@nostr-wot/auth': ^5.0.1-next.0
+      '@nostr-wot/dm': ^2.0.1-next.0
+      '@nostr-wot/ui': ^2.0.1-next.0
+      '@nostr-wot/wallet': ^2.0.1-next.0
+      nostr-tools: '>=2.0.0'
+      react: '>=16.8.0'
+    peerDependenciesMeta:
+      '@nostr-wot/auth':
+        optional: true
+      '@nostr-wot/dm':
+        optional: true
+      '@nostr-wot/ui':
+        optional: true
+      '@nostr-wot/wallet':
+        optional: true
+      react:
+        optional: true
+
   nth-check@2.1.1:
     resolution: {integrity: sha512-lqjrjmaOoAnWfMmBPL+XNnynZh2+swxiX3WUE0s4yEHI6m+AwrK2UZOimIRl3X/4QctVqS8AiZjFqyOGrMXb/w==}
 
@@ -2762,33 +2773,31 @@ snapshots:
     transitivePeerDependencies:
       - supports-color
 
-  '@nostr-wot/data@0.5.1(nostr-tools@2.23.3(typescript@5.8.3))(react@19.2.6)':
-    dependencies:
-      nostr-tools: 2.23.3(typescript@5.8.3)
-    optionalDependencies:
-      react: 19.2.6
-
-  '@nostr-wot/pq@0.2.2(nostr-tools@2.23.3(typescript@5.8.3))':
+  '@nostr-wot/pq@1.0.0(nostr-tools@2.23.3(typescript@5.8.3))':
     dependencies:
       '@noble/ciphers': 1.3.0
       '@noble/hashes': 1.8.0
       '@noble/post-quantum': 0.6.1
       nostr-tools: 2.23.3(typescript@5.8.3)
 
-  '@nostr-wot/signers@1.2.0(nostr-tools@2.23.3(typescript@5.8.3))':
+  '@nostr-wot/ui@file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6)':
     dependencies:
-      '@noble/hashes': 1.8.0
-      '@nostr-wot/pq': 0.2.2(nostr-tools@2.23.3(typescript@5.8.3))
       nostr-tools: 2.23.3(typescript@5.8.3)
-
-  '@nostr-wot/ui@0.7.1(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6)':
-    dependencies:
-      '@nostr-wot/data': 0.5.1(nostr-tools@2.23.3(typescript@5.8.3))(react@19.2.6)
-      '@nostr-wot/signers': 1.2.0(nostr-tools@2.23.3(typescript@5.8.3))
-      nostr-tools: 2.23.3(typescript@5.8.3)
+      nostr-wot-sdk: 3.0.1(@nostr-wot/ui@file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6))(nostr-tools@2.23.3(typescript@5.8.3))(react@19.2.6)
       qrcode: 1.5.4
       react: 19.2.6
       react-dom: 19.2.6(react@19.2.6)
+    transitivePeerDependencies:
+      - '@nostr-wot/auth'
+      - '@nostr-wot/dm'
+      - '@nostr-wot/wallet'
+
+  '@nostr-wot/wot@3.0.1(nostr-tools@2.23.3(typescript@5.8.3))(nostr-wot-sdk@3.0.1(@nostr-wot/ui@file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6))(nostr-tools@2.23.3(typescript@5.8.3))(react@19.2.6))(react@19.2.6)':
+    dependencies:
+      nostr-tools: 2.23.3(typescript@5.8.3)
+    optionalDependencies:
+      nostr-wot-sdk: 3.0.1(@nostr-wot/ui@file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6))(nostr-tools@2.23.3(typescript@5.8.3))(react@19.2.6)
+      react: 19.2.6
 
   '@open-draft/deferred-promise@2.2.0': {}
 
@@ -4130,6 +4139,16 @@ snapshots:
       typescript: 5.8.3
 
   nostr-wasm@0.1.0: {}
+
+  nostr-wot-sdk@3.0.1(@nostr-wot/ui@file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6))(nostr-tools@2.23.3(typescript@5.8.3))(react@19.2.6):
+    dependencies:
+      '@noble/hashes': 1.8.0
+      '@nostr-wot/pq': 1.0.0(nostr-tools@2.23.3(typescript@5.8.3))
+      '@nostr-wot/wot': 3.0.1(nostr-tools@2.23.3(typescript@5.8.3))(nostr-wot-sdk@3.0.1(@nostr-wot/ui@file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6))(nostr-tools@2.23.3(typescript@5.8.3))(react@19.2.6))(react@19.2.6)
+      nostr-tools: 2.23.3(typescript@5.8.3)
+    optionalDependencies:
+      '@nostr-wot/ui': file:vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz(nostr-tools@2.23.3(typescript@5.8.3))(react-dom@19.2.6(react@19.2.6))(react@19.2.6)
+      react: 19.2.6
 
   nth-check@2.1.1:
     dependencies:

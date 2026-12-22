@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'preact/hooks'
-import { useLogout, useSigner } from '@nostr-wot/ui'
-import type { NostrSigner } from '@nostr-wot/signers'
+import { clearPersistedNip46, clearPersistedNsec } from '@nostr-wot/ui'
 import { adminApi, type PublicRelayInfo, type SetupStatus } from '../../services/AdminApiClient'
 import { AdminAuth } from './AdminAuth'
 import { AdminSetupWizard } from './AdminSetupWizard'
@@ -14,7 +13,6 @@ import { SearchIcon } from './SearchIcon'
 import { AdminSaveBar } from './AdminSaveBar'
 import { SettingsDirtyProvider } from './settingsDirty'
 import { AdminIdentity } from './AdminIdentity'
-import { clearStoredSigners } from './adminSigner'
 import {
   AccessIcon,
   DocsIcon,
@@ -123,9 +121,6 @@ export const AdminPanel = (_props: { path?: string }) => {
   const [globalSearch, setGlobalSearch] = useState('')
   const [relayInfo, setRelayInfo] = useState<PublicRelayInfo | null>(null)
   const [iconBroken, setIconBroken] = useState(false)
-  const [signedOut, setSignedOut] = useState(false)
-  const signer = useSigner() as NostrSigner | null
-  const sdkLogout = useLogout()
 
   // Brand the console from the relay's own NIP-11 identity, and point the
   // browser tab at the same icon so several deployments stay distinguishable.
@@ -226,27 +221,16 @@ export const AdminPanel = (_props: { path?: string }) => {
   }
 
   if (!authenticated) {
-    return (
-      <AdminAuth
-        fresh={signedOut}
-        onAuthenticated={() => {
-          setSignedOut(false)
-          setAuthenticated(true)
-        }}
-      />
-    )
+    return <AdminAuth onAuthenticated={() => setAuthenticated(true)} />
   }
 
-  // Dropping the token alone was not a sign-out: the SDK still held the
-  // signer, so the login screen authenticated straight back in with it. Clear
-  // the persisted signer and the SDK session too, and have the login screen
-  // wait for an explicit choice -- an extension signer is always re-derivable.
-  // The relay has no server-side logout endpoint; the token lapses at its TTL.
-  const handleLogout = async () => {
+  // Only the server-issued tab token survives the signing request. Also
+  // forget records left by older versions on explicit logout.
+  const handleLogout = () => {
     adminApi.clearToken()
-    setSignedOut(true)
-    await clearStoredSigners(signer)
-    await sdkLogout().catch(() => undefined)
+    void Promise.allSettled([clearPersistedNip46(), clearPersistedNsec()])
+    setGlobalSearch('')
+    setActiveTab('dashboard')
     setAuthenticated(false)
   }
 

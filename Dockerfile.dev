@@ -34,12 +34,13 @@ RUN set -eux; \
         g++; \
     rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*; \
     apt-get clean; \
-    npm install -g pnpm@10
+    npm install -g pnpm@9.15.9
 
 COPY frontend/package*.json ./
 COPY frontend/pnpm-lock.yaml ./
+COPY frontend/vendor/ ./vendor/
 
-RUN pnpm install
+RUN pnpm install --frozen-lockfile
 
 COPY frontend/src ./src
 COPY frontend/index.html ./

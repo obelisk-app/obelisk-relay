@@ -17,7 +17,7 @@ This is the frontend for the Nostr Groups application, built with Preact and Typ
 pnpm install --frozen-lockfile
 ```
 
-The local `vendor/nostr-wot-ui-2.0.1-obelisk.9.tgz` comes from the [Obelisk SDK fork](https://github.com/Fabricio333/nostr-wot-sdk/tree/ui-v2.0.1-obelisk.9/packages/ui). Keep it with `pnpm-lock.yaml` and `nostr-wot-sdk@3.0.1` in the build context.
+The local `vendor/nostr-wot-ui-2.0.1-obelisk.10.tgz` comes from the [Obelisk SDK fork](https://github.com/Fabricio333/nostr-wot-sdk/tree/ui-v2.0.1-obelisk.10/packages/ui). Keep it with `pnpm-lock.yaml` and `nostr-wot-sdk@3.0.2` in the build context.
 
 2. Configure environment variables (optional):
 
